@@ -1,0 +1,9 @@
+dataset/
+output/*.tsv
+.venv/
+__pycache__/
+*.pyc
+*.pkl
+*.joblib
+.ipynb_checkpoints/
+.DS_Store

@@ -1,5 +1,9 @@
 # Reproduce the PrimeTime baseline
 
+For managed cloud training, see the complete [SageMaker setup and run guide](cloud/README.md).
+It includes AWS authentication, IAM policies, S3 upload, small/full-target runs,
+monitoring, artifact download, and offline prediction commands.
+
 Run the commands below **from this directory**. Tested on Python 3.12.0.
 `requirements.txt` has no third-party dependencies. No network, API keys, downloaded
 models, or external data are required. Supply the original challenge dataset with

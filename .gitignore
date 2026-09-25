@@ -1,6 +1,7 @@
 dataset/
 output/*.tsv
 .venv/
+.venv-sagemaker/
 __pycache__/
 *.pyc
 *.pkl

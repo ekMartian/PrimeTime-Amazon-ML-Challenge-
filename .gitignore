@@ -1,9 +1,13 @@
 dataset/
 output/*.tsv
 .venv/
+.venv-sagemaker/
 __pycache__/
 *.pyc
 *.pkl
 *.joblib
 .ipynb_checkpoints/
 .DS_Store
+artifacts/
+*.sqlite
+*.sqlite-journal

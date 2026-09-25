@@ -1,0 +1,123 @@
+# Reproduce the PrimeTime baseline
+
+Run the commands below **from this directory**. Tested on Python 3.12.0.
+`requirements.txt` has no third-party dependencies. No network, API keys, downloaded
+models, or external data are required. Supply the original challenge dataset with
+`train/train_source{1,2,3}.tsv`, `train/train_ground_truth.tsv`, and
+`test/test_source{1,2,3}.tsv` under your data directory.
+
+## 1. Verify the implementation
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests check singleton/macro scoring, preservation of Indian scripts, unseen
+country retrieval, candidate containment, and a full train/predict/official-validator
+cycle with a synthetic fixture whose test country is France.
+
+## 2. Bounded smoke run on the supplied data
+
+```bash
+python3 -m src.train \
+  --data-dir /Users/ashwath/Desktop/student_resource/dataset \
+  --work-dir artifacts/smoke \
+  --max-anchors 200 --negative-limit 4000 --epochs 15
+```
+
+Replace the data path as needed. The trainer samples anchors uniformly using a
+seeded streaming reservoir. It scans the source files even in smoke mode, retaining
+the sampled anchors' labeled targets plus a bounded number of distractors. This
+label-informed reduction is for **smoke testing only**: it makes retrieval much
+easier, and its metrics must not be reported as full-data performance. The first
+4,000 non-positive target rows are used as distractors, not a representative sample.
+
+## 3. Train with the complete target universe
+
+```bash
+python3 -m src.train \
+  --data-dir /Users/ashwath/Desktop/student_resource/dataset \
+  --work-dir artifacts/full \
+  --max-anchors 5000 --max-candidates 60 --max-postings 200 --epochs 20
+```
+
+Omitting `--negative-limit` indexes **all training S2/S3 records**. The classifier
+uses all retrieved pairs for the sampled S1 anchors. Increase `--max-anchors` for
+more training coverage after profiling memory and runtime. The 80/20 holdout splits
+complete anchors, then searches thresholds 0.00–1.00 in increments of 0.01. It does
+not split pairs randomly. Retrieval misses count as false negatives during scoring.
+
+The work directory contains `train.sqlite`, `model.json`, `metrics.json`, and up to
+100 held-out error examples in `validation_errors.json`. Metrics include blocking
+recall, the oracle macro score possible given those candidates, threshold-tuning
+score, and scores by country. The exported model is refitted on all sampled anchors;
+reported validation scores belong to the pre-refit model.
+
+Choose a **fresh work directory** for each experiment: existing indexes are not
+overwritten. An interrupted index is incomplete and must not be reused. There is
+no training-resume implementation. The full target index can be large: each target
+contributes multiple postings. Provision ample disk and benchmark before scaling.
+
+## 4. Generate all test outputs
+
+```bash
+python3 -m src.predict \
+  --data-dir /Users/ashwath/Desktop/student_resource/dataset \
+  --model artifacts/full/model.json \
+  --index artifacts/test.sqlite \
+  --output-dir ../../output
+```
+
+Test targets are indexed independently of training targets. Every test S1 row is
+processed, with no country whitelist. The saved model carries retrieval settings
+so inference uses the same caps. The candidate TSV contains exactly the post-ranking
+set passed to the classifier; no extra candidates are introduced after scoring.
+
+Use `--reuse-index` to reuse a completed test index with the same input paths, sizes,
+and modification times. Output files must not already exist. Interrupted predictions
+leave `.partial` files; use a fresh output directory to restart. No final-named TSVs
+are published until inference finishes. Smoke models are rejected by default;
+`--allow-smoke-model` exists only for deliberate pipeline checks.
+
+## 5. Validate and package
+
+```bash
+python3 -m src.submission.validate_submission \
+  --matching ../../output/matching_results.tsv \
+  --candidate ../../output/candidate_pairs.tsv \
+  --test-dir /Users/ashwath/Desktop/student_resource/dataset/test \
+  --check-ids
+```
+
+This is the supplied official validator, copied locally so this folder is
+self-contained. `--check-ids` also verifies target existence; the official script
+can require several GB of RAM on the full outputs. Without it, existence checking
+is skipped. The writer itself enforces matches ⊆ candidates. Validation verifies
+format, not accuracy.
+
+Upload only `matching_results.tsv` to the leaderboard. The final ZIP must contain
+`output/` with both TSVs, this pipeline under `code/business_entity_resolution/`,
+and the completed root `Documentation_template.md`. Include the chosen model,
+metrics, and exact experiment settings for auditability; exclude disposable SQLite
+indexes, caches, and supplied raw data. Fill team members and actual full-run results
+before packaging. No final submission ZIP has been created yet.
+
+## Source layout
+
+- `src/config.py`: streaming input and defaults.
+- `src/blocking/`: normalization, blocking keys, disk-backed candidate index.
+- `src/features.py`, `src/model.py`: pair features and logistic regression.
+- `src/train.py`: sampling, grouped holdout, threshold selection, model serialization.
+- `src/predict.py`: streaming test inference.
+- `src/evaluate.py`: exact singleton-aware macro F0.5 and CLI evaluation.
+- `src/submission/`: dual-output writer and supplied validator.
+
+Standalone evaluation accepts a complete predictions file for the provided truth:
+
+```bash
+python3 -m src.evaluate --truth path/to/heldout_truth.tsv --predictions path/to/heldout_predictions.tsv
+```
+
+The baseline has 13 features plus one bias (14 learned parameters), trained only on
+challenge labels. New baseline code and generated weights are MIT licensed as
+specified in `LICENSE`; the supplied challenge validator retains its original terms.

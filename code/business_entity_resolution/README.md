@@ -48,7 +48,8 @@ python3 -m src.train \
 Omitting `--negative-limit` indexes **all training S2/S3 records**. The classifier
 uses all retrieved pairs for the sampled S1 anchors. Increase `--max-anchors` for
 more training coverage after profiling memory and runtime. The 80/20 holdout splits
-complete anchors, then searches thresholds 0.00–1.00 in increments of 0.01. It does
+complete anchors, then searches two thresholds (one for each anchor's most likely
+candidate, one for any additional matches) on a 0.05 grid refined to 0.01. It does
 not split pairs randomly. Retrieval misses count as false negatives during scoring.
 
 The work directory contains `train.sqlite`, `model.json`, `metrics.json`, and up to
@@ -122,6 +123,6 @@ Standalone evaluation accepts a complete predictions file for the provided truth
 python3 -m src.evaluate --truth path/to/heldout_truth.tsv --predictions path/to/heldout_predictions.tsv
 ```
 
-The baseline has 13 features plus one bias (14 learned parameters), trained only on
+The model has 17 features plus one bias (18 learned parameters), trained only on
 challenge labels. New baseline code and generated weights are MIT licensed as
 specified in `LICENSE`; the supplied challenge validator retains its original terms.

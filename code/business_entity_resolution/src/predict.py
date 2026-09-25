@@ -6,8 +6,8 @@ from pathlib import Path
 from .blocking.candidate_generation import CandidateIndex
 from .blocking.normalize import prepare
 from .config import records
-from .features import FEATURE_NAMES, pair_features
-from .model import probability
+from .features import FEATURE_NAMES, candidate_features
+from .model import probability, select
 from .submission.build_submission import output_writers, write_row
 
 
@@ -40,8 +40,10 @@ def main():
             for i, raw in enumerate(records(test / "test_source1.tsv"), 1):
                 row = prepare(raw)
                 candidates = index.candidates(row, model["max_candidates"], model["max_postings"])
-                matches = [target["entity_id"] for target in candidates
-                           if probability(model["weights"], pair_features(row, target)) >= model["threshold"]]
+                scored = [(target, probability(model["weights"], features))
+                          for target, features in candidate_features(row, candidates)]
+                picked = select(scored, model["threshold"], model.get("threshold_extra"))
+                matches = [target["entity_id"] for target in candidates if target["entity_id"] in picked]
                 write_row(writers, row["entity_id"], [target["entity_id"] for target in candidates], matches)
                 if i % 10000 == 0:
                     print(f"Predicted {i:,} anchors", flush=True)

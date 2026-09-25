@@ -8,8 +8,10 @@ from pathlib import Path
 from src.blocking.candidate_generation import CandidateIndex
 from src.blocking.normalize import prepare
 from src.evaluate import entity_score, macro_score
-from src.features import pair_features
-from src.model import fit, probability
+from src.blocking.blocking import keys
+from src.blocking.normalize import skeleton
+from src.features import FEATURE_NAMES, candidate_features
+from src.model import fit, probability, select
 from src.submission.build_submission import output_writers, write_row
 
 
@@ -85,11 +87,30 @@ class PipelineTests(unittest.TestCase):
 
     def test_learns_matching_signal(self):
         anchor = prepare(row("S1-1"))
-        positive = pair_features(anchor, prepare(row("S2-1")))
-        negative = pair_features(anchor, prepare(row("S2-2", "Unrelated Bakery", "99 Other Road")))
+        pairs = dict(candidate_features(anchor, [prepare(row("S2-1")),
+                                                 prepare(row("S2-2", "Unrelated Bakery", "99 Other Road"))]))
+        positive, negative = pairs["S2-1"], pairs["S2-2"]
+        self.assertEqual(len(positive), len(FEATURE_NAMES))
         weights = fit([(positive, 1), (negative, 0)] * 30)
         self.assertGreater(probability(weights, positive), 0.9)
         self.assertLess(probability(weights, negative), 0.1)
+
+    def test_indian_name_variants_normalize_together(self):
+        a = prepare(row("S1-1", "M/s Shree Krishna Traders Pvt. Ltd.", "12 MG Rd", "IN"))
+        b = prepare(row("S2-1", "SRI KRISNA TRADERS (P) LTD", "12 M.G. Road", "India"))
+        self.assertEqual(a["core"], "sri krishna traders")
+        self.assertEqual(a["skel"], b["skel"])
+        self.assertEqual(a["country"], b["country"])
+        self.assertTrue(set(keys(a)) & set(keys(b)))
+        self.assertEqual(skeleton("lakshmi"), skeleton("laxmi"))
+        self.assertEqual(skeleton("१२३"), "१२३")
+
+    def test_select_top_and_extra_thresholds(self):
+        scored = [("a", 0.9), ("b", 0.6), ("c", 0.3)]
+        self.assertEqual(select(scored, 0.5, 0.5), {"a", "b"})
+        self.assertEqual(select(scored, 0.5, 0.95), {"a"})
+        self.assertEqual(select(scored, 0.95, 0.1), set())
+        self.assertEqual(select([], 0.5), set())
 
 
 if __name__ == "__main__":

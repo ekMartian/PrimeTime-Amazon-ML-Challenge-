@@ -26,3 +26,14 @@ def fit(examples, epochs=20):
             for j, value in enumerate(features, 1):
                 weights[j] -= rate * (error * value + 0.0001 * weights[j])
     return weights
+
+
+def select(scored, threshold, threshold_extra=None):
+    """Matches for one anchor: the most likely candidate if it reaches `threshold`,
+    plus any other candidate reaching `threshold_extra` (multi-match businesses)."""
+    threshold_extra = threshold if threshold_extra is None else threshold_extra
+    if not scored:
+        return set()
+    top_id, top_p = max(scored, key=lambda item: (item[1], item[0]))
+    chosen = {target for target, p in scored if p >= threshold_extra and target != top_id}
+    return chosen | {top_id} if top_p >= threshold else set()

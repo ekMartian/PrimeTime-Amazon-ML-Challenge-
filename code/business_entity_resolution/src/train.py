@@ -8,8 +8,8 @@ from .blocking.candidate_generation import CandidateIndex
 from .blocking.normalize import prepare
 from .config import records, truth_rows, SEED, MAX_CANDIDATES, MAX_POSTINGS
 from .evaluate import macro_score
-from .features import FEATURE_NAMES, pair_features
-from .model import fit, probability
+from .features import FEATURE_NAMES, candidate_features
+from .model import fit, probability, select
 
 
 def sample_anchors(path, count):
@@ -64,7 +64,7 @@ def main():
     for i, row in enumerate(anchors):
         id_ = row["entity_id"]
         candidates = index.candidates(row, args.max_candidates, args.max_postings)
-        pairs = [(target["entity_id"], pair_features(row, target)) for target in candidates]
+        pairs = candidate_features(row, candidates)
         examples = [(features, int(target in truth[id_])) for target, features in pairs]
         all_examples.extend(examples)
         candidate_map[id_] = {target for target, _ in pairs}
@@ -78,20 +78,28 @@ def main():
     weights = fit(training, args.epochs)
     scored = {id_: [(target, probability(weights, features)) for target, features in pairs]
               for id_, pairs in validation.items()}
-    best_score, threshold = -1.0, 1.0
-    for t in [i / 100 for i in range(101)]:
-        predicted = {id_: {target for target, p in pairs if p >= t} for id_, pairs in scored.items()}
-        score = macro_score(validation_truth, predicted)
-        if score >= best_score:  # Prefer the more conservative threshold on ties.
-            best_score, threshold = score, t
-    predictions = {id_: {target for target, p in pairs if p >= threshold} for id_, pairs in scored.items()}
+    # Two thresholds: one for the single most likely candidate, one for any extra matches.
+    # Coarse grid first, then a finer grid around the best pair; ties prefer higher thresholds.
+    def search(grid_top, grid_extra, best):
+        for t in grid_top:
+            for e in grid_extra:
+                score = macro_score(validation_truth, {id_: select(pairs, t, e) for id_, pairs in scored.items()})
+                if score > best[0] or (score == best[0] and (t, e) > best[1:]):
+                    best = (score, t, e)
+        return best
+    coarse = [i / 20 for i in range(21)]
+    best_score, threshold, threshold_extra = search(coarse, coarse, (-1.0, 1.0, 1.0))
+    fine = lambda c: [round(c + i / 100, 2) for i in range(-5, 6) if 0 <= c + i / 100 <= 1]
+    best_score, threshold, threshold_extra = search(fine(threshold), fine(threshold_extra),
+                                                    (best_score, threshold, threshold_extra))
+    predictions = {id_: select(pairs, threshold, threshold_extra) for id_, pairs in scored.items()}
     true_count = sum(len(ids) for ids in validation_truth.values())
     retained = sum(len(ids & candidate_map[id_]) for id_, ids in validation_truth.items())
     metrics = {
         "scope": "SMOKE_ONLY_REDUCED_TARGET_POOL" if args.negative_limit is not None else "full_target_pool_sampled_anchors",
         "sampled_anchors": len(anchors), "validation_anchors": len(validation_truth),
         "training_pairs": len(training), "validation_macro_f0.5": best_score,
-        "threshold": threshold, "validation_candidate_recall": retained / true_count if true_count else None,
+        "threshold": threshold, "threshold_extra": threshold_extra, "validation_candidate_recall": retained / true_count if true_count else None,
         "validation_oracle_macro_f0.5": macro_score(validation_truth,
             {id_: ids & candidate_map[id_] for id_, ids in validation_truth.items()}),
         "validation_by_country": {}, "seed": SEED,
@@ -104,7 +112,8 @@ def main():
     # Refit on all sampled anchors after selecting the threshold; no test labels used.
     final_weights = fit(all_examples, args.epochs)
     model = {"version": 1, "features": FEATURE_NAMES, "weights": final_weights,
-             "threshold": threshold, "max_candidates": args.max_candidates,
+             "threshold": threshold, "threshold_extra": threshold_extra,
+             "max_candidates": args.max_candidates,
              "max_postings": args.max_postings, "seed": SEED,
              "training_scope": metrics["scope"], "license": "MIT"}
     (args.work_dir / "model.json").write_text(json.dumps(model, indent=2) + "\n")

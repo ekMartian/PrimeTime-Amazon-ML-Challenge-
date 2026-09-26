@@ -35,8 +35,8 @@ def read_model(channel_dir):
     archive = channel_dir / "model.tar.gz"
     with tarfile.open(archive, "r:gz") as tar:
         member = next((m for m in tar if m.name in ("model.json", "./model.json")), None)
-        if member is None or not member.isfile() or member.size > 1024 * 1024:
-            raise ValueError("Expected a small regular model.json file in model.tar.gz")
+        if member is None or not member.isfile() or member.size > 64 * 1024 * 1024:
+            raise ValueError("Expected a regular model.json file (under 64 MB) in model.tar.gz")
         return tar.extractfile(member).read()
 
 

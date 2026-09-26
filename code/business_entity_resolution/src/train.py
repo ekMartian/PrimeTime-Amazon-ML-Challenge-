@@ -9,7 +9,7 @@ from .blocking.normalize import prepare
 from .config import records, truth_rows, SEED, MAX_CANDIDATES, MAX_POSTINGS
 from .evaluate import macro_score
 from .features import FEATURE_NAMES, candidate_features
-from .model import fit, probability, select
+from .model import Scorer, fit, fit_lgbm, lightgbm_available, select
 
 
 def sample_anchors(path, count):
@@ -34,8 +34,17 @@ def main():
                         help="Smoke test only: retain this many distractors plus sampled anchors' true targets")
     parser.add_argument("--max-candidates", type=int, default=MAX_CANDIDATES)
     parser.add_argument("--max-postings", type=int, default=MAX_POSTINGS)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=20, help="Logistic regression only")
+    parser.add_argument("--model", choices=["auto", "lgbm", "logistic"], default="auto",
+                        help="auto = LightGBM when installed, otherwise logistic regression")
     args = parser.parse_args()
+    if args.model == "auto":
+        args.model = "lgbm" if lightgbm_available() else "logistic"
+        if args.model == "logistic":
+            print("NOTE: LightGBM not installed (pip install lightgbm); using logistic regression", flush=True)
+    elif args.model == "lgbm" and not lightgbm_available():
+        parser.error("LightGBM is not installed: pip install lightgbm (or use --model logistic)")
+    print(f"Classifier: {args.model}", flush=True)
     if min(args.max_anchors, args.max_candidates, args.max_postings, args.epochs) <= 0:
         parser.error("Counts must be positive")
     if args.negative_limit is not None and args.negative_limit < 0:
@@ -75,8 +84,14 @@ def main():
         if (i + 1) % 250 == 0:
             print(f"Featurized {i + 1:,}/{len(anchors):,} anchors", flush=True)
     index.close()
-    weights = fit(training, args.epochs)
-    scored = {id_: [(target, probability(weights, features)) for target, features in pairs]
+    def train_model(examples):
+        if args.model == "lgbm":
+            return {"model_type": "lgbm", "lgbm_model": fit_lgbm(examples)}
+        return {"model_type": "logistic", "weights": fit(examples, args.epochs)}
+
+    print(f"Training {args.model} on {len(training):,} pairs", flush=True)
+    scorer = Scorer(train_model(training))
+    scored = {id_: list(zip([target for target, _ in pairs], scorer.score([f for _, f in pairs])))
               for id_, pairs in validation.items()}
     # Two thresholds: one for the single most likely candidate, one for any extra matches.
     # Coarse grid first, then a finer grid around the best pair; ties prefer higher thresholds.
@@ -98,7 +113,7 @@ def main():
     metrics = {
         "scope": "SMOKE_ONLY_REDUCED_TARGET_POOL" if args.negative_limit is not None else "full_target_pool_sampled_anchors",
         "sampled_anchors": len(anchors), "validation_anchors": len(validation_truth),
-        "training_pairs": len(training), "validation_macro_f0.5": best_score,
+        "model_type": args.model, "training_pairs": len(training), "validation_macro_f0.5": best_score,
         "threshold": threshold, "threshold_extra": threshold_extra, "validation_candidate_recall": retained / true_count if true_count else None,
         "validation_oracle_macro_f0.5": macro_score(validation_truth,
             {id_: ids & candidate_map[id_] for id_, ids in validation_truth.items()}),
@@ -110,19 +125,32 @@ def main():
         subset = {row["entity_id"]: truth[row["entity_id"]] for row in anchors[cut:] if row["country"] == country}
         metrics["validation_by_country"][country] = macro_score(subset, predictions)
     # Refit on all sampled anchors after selecting the threshold; no test labels used.
-    final_weights = fit(all_examples, args.epochs)
-    model = {"version": 1, "features": FEATURE_NAMES, "weights": final_weights,
+    print(f"Refitting on all {len(all_examples):,} pairs", flush=True)
+    model = {"version": 2, "features": FEATURE_NAMES, **train_model(all_examples),
              "threshold": threshold, "threshold_extra": threshold_extra,
              "max_candidates": args.max_candidates,
              "max_postings": args.max_postings, "seed": SEED,
              "training_scope": metrics["scope"], "license": "MIT"}
     (args.work_dir / "model.json").write_text(json.dumps(model, indent=2) + "\n")
+    # For each miss, say whether blocking never retrieved it or the classifier rejected it.
+    probabilities = {id_: dict(pairs) for id_, pairs in scored.items()}
+    errors = []
+    for id_, ids in validation_truth.items():
+        if predictions[id_] == ids:
+            continue
+        missed = ids - predictions[id_]
+        errors.append({"source1_entity_id": id_,
+                       "false_positives": sorted(predictions[id_] - ids),
+                       "false_negatives": sorted(missed),
+                       "missed_not_retrieved": sorted(missed - candidate_map[id_]),
+                       "missed_rejected": {t: round(probabilities[id_][t], 3) for t in sorted(missed & candidate_map[id_])},
+                       "wrong_probability": {t: round(probabilities[id_][t], 3) for t in sorted(predictions[id_] - ids)}})
+    (args.work_dir / "validation_errors.json").write_text(json.dumps(errors[:200], indent=2, ensure_ascii=False) + "\n")
+    lost = sum(len(e["false_negatives"]) for e in errors)
+    not_retrieved = sum(len(e["missed_not_retrieved"]) for e in errors)
+    metrics["missed_matches"] = {"total": lost, "not_retrieved_by_blocking": not_retrieved,
+                                 "retrieved_but_rejected": lost - not_retrieved}
     (args.work_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    (args.work_dir / "validation_errors.json").write_text(json.dumps([
-        {"source1_entity_id": id_, "false_positives": sorted(predictions[id_] - ids),
-         "false_negatives": sorted(ids - predictions[id_])}
-        for id_, ids in validation_truth.items() if predictions[id_] != ids
-    ][:100], indent=2) + "\n")
     print(json.dumps(metrics, indent=2))
 
 

@@ -1,8 +1,23 @@
-"""Logistic regression trained from scratch, using only Python's standard library."""
+"""Pair classifiers: gradient-boosted trees (LightGBM, MIT) or logistic regression (stdlib only)."""
 import math
 import random
 from .config import SEED
 from .features import FEATURE_NAMES
+
+# Conservative fixed settings: no tuning on the validation anchors, so the reported
+# validation score is not optimised twice.
+LGBM_PARAMS = {"objective": "binary", "learning_rate": 0.05, "num_leaves": 63, "min_data_in_leaf": 50,
+               "feature_fraction": 0.9, "bagging_fraction": 0.8, "bagging_freq": 1, "lambda_l2": 1.0,
+               "seed": SEED, "deterministic": True, "num_threads": 4, "verbose": -1}
+LGBM_ROUNDS = 400
+
+
+def lightgbm_available():
+    try:
+        import lightgbm  # noqa: F401
+        return True
+    except (ImportError, OSError):   # OSError: missing libomp on some Macs
+        return False
 
 
 def probability(weights, features):
@@ -11,8 +26,8 @@ def probability(weights, features):
 
 
 def fit(examples, epochs=20):
-    if {label for _, label in examples} != {0, 1}:
-        raise ValueError("Training candidates must contain both positive and negative pairs; increase the sample")
+    """Logistic regression by stochastic gradient descent with L2 regularisation."""
+    check_labels(examples)
     weights = [0.0] * (len(FEATURE_NAMES) + 1)
     order = list(range(len(examples)))
     rng = random.Random(SEED)
@@ -26,6 +41,46 @@ def fit(examples, epochs=20):
             for j, value in enumerate(features, 1):
                 weights[j] -= rate * (error * value + 0.0001 * weights[j])
     return weights
+
+
+def fit_lgbm(examples):
+    """Gradient-boosted trees; returns the model as text so it can live inside model.json."""
+    import lightgbm
+    import numpy
+    check_labels(examples)
+    x = numpy.asarray([features for features, _ in examples], dtype=numpy.float32)
+    y = numpy.asarray([label for _, label in examples], dtype=numpy.float32)
+    booster = lightgbm.train(LGBM_PARAMS, lightgbm.Dataset(x, y, feature_name=FEATURE_NAMES),
+                             num_boost_round=LGBM_ROUNDS)
+    return booster.model_to_string()
+
+
+def check_labels(examples):
+    if {label for _, label in examples} != {0, 1}:
+        raise ValueError("Training candidates must contain both positive and negative pairs; increase the sample")
+
+
+class Scorer:
+    """Scores batches of feature vectors with whichever model a model.json describes."""
+
+    def __init__(self, model):
+        self.kind = model.get("model_type", "logistic")
+        if self.kind == "lgbm":
+            import lightgbm
+            import numpy
+            self.numpy = numpy
+            self.booster = lightgbm.Booster(model_str=model["lgbm_model"])
+            self.booster.params["num_threads"] = 1   # prediction parallelism comes from workers
+        else:
+            self.weights = model["weights"]
+
+    def score(self, rows):
+        if not rows:
+            return []
+        if self.kind == "lgbm":
+            return self.booster.predict(self.numpy.asarray(rows, dtype=self.numpy.float32),
+                                        num_threads=1).tolist()
+        return [probability(self.weights, row) for row in rows]
 
 
 def select(scored, threshold, threshold_extra=None):

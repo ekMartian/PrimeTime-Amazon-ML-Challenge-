@@ -12,7 +12,7 @@ MODEL="${MODEL:-auto}"              # auto (LightGBM if installed) | lgbm | logi
 POOL="${POOL:-1500000}"             # "medium": how many target records to search (full data = 10.3M)
 MEDIUM_ANCHORS="${MEDIUM_ANCHORS:-10000}"  # "medium": how many businesses to sample (20% become the audit set)
 SEED="${SEED:-2026}"
-EXCLUDE="${EXCLUDE:-}"              # ablation: feature groups to switch off, e.g. EXCLUDE=components                # which businesses are sampled/held out; change for a fresh holdout
+EXCLUDE="${EXCLUDE-components}"     # feature groups to switch off (default: components; EXCLUDE= for none)                # which businesses are sampled/held out; change for a fresh holdout
 CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 DEFAULT_WORKERS=$(( CORES > 3 ? CORES - 2 : 1 )); [ "$DEFAULT_WORKERS" -gt 8 ] && DEFAULT_WORKERS=8
 WORKERS="${WORKERS:-$DEFAULT_WORKERS}"   # CPU cores to use (default: all but 2, at most 8)

@@ -9,6 +9,7 @@ MIN_FREE_GB="${MIN_FREE_GB:-8}"     # stop if free disk drops below this
 MAX_RAM_GB="${MAX_RAM_GB:-6}"       # stop if the job (all its processes) uses more RAM than this
 ANCHORS="${ANCHORS:-20000}"         # training businesses sampled in "full" mode
 MODEL="${MODEL:-auto}"              # auto (LightGBM if installed) | lgbm | logistic
+SEED="${SEED:-2026}"                # which businesses are sampled/held out; change for a fresh holdout
 CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 DEFAULT_WORKERS=$(( CORES > 3 ? CORES - 2 : 1 )); [ "$DEFAULT_WORKERS" -gt 8 ] && DEFAULT_WORKERS=8
 WORKERS="${WORKERS:-$DEFAULT_WORKERS}"   # CPU cores to use (default: all but 2, at most 8)
@@ -37,7 +38,7 @@ mkdir -p "$RUN/tmp"
 export TMPDIR="$RUN/tmp" SQLITE_TMPDIR="$RUN/tmp" PYTHONUNBUFFERED=1
 free_gb(){ df -k "$RUN" | awk 'NR==2{printf "%d", $4/1048576}'; }
 lines(){ local n=0 f; for f in "$@"; do n=$((n + $(wc -l < "$f"))); done; echo "$n"; }
-TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL" --workers "$WORKERS")
+TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL" --workers "$WORKERS" --seed "$SEED")
 
 case "$MODE" in
   small)  NEED_GB=2

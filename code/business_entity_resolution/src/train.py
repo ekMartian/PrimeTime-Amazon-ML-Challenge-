@@ -15,8 +15,8 @@ from .features import FEATURE_NAMES, candidate_features
 from .model import Scorer, fit, fit_lgbm, lightgbm_available, select
 
 
-def sample_anchors(path, count):
-    rng = random.Random(SEED)
+def sample_anchors(path, count, seed=SEED):
+    rng = random.Random(seed)
     sample = []
     for i, row in enumerate(records(path)):
         if i < count:
@@ -66,6 +66,8 @@ def main():
     parser.add_argument("--max-candidates", type=int, default=MAX_CANDIDATES)
     parser.add_argument("--max-postings", type=int, default=MAX_POSTINGS)
     parser.add_argument("--epochs", type=int, default=20, help="Logistic regression only")
+    parser.add_argument("--seed", type=int, default=SEED,
+                        help="Which businesses are sampled and held out; change it for a fresh, unseen holdout")
     parser.add_argument("--workers", type=int, default=1,
                         help="CPU cores for index building and featurization (results are identical)")
     parser.add_argument("--model", choices=["auto", "lgbm", "logistic"], default="auto",
@@ -84,7 +86,7 @@ def main():
         parser.error("negative-limit must be nonnegative")
     args.work_dir.mkdir(parents=True, exist_ok=True)
     train = args.data_dir / "train"
-    anchors = sample_anchors(train / "train_source1.tsv", args.max_anchors)
+    anchors = sample_anchors(train / "train_source1.tsv", args.max_anchors, args.seed)
     if len(anchors) < 10:
         raise ValueError("Need at least 10 Source 1 records for a grouped holdout")
     selected = {row["entity_id"] for row in anchors}
@@ -97,7 +99,7 @@ def main():
                                  [train / f"train_source{s}.tsv" for s in (2, 3)],
                                  keep_ids=keep, negative_limit=args.negative_limit, workers=args.workers)
     index.close()
-    rng = random.Random(SEED)
+    rng = random.Random(args.seed)
     rng.shuffle(anchors)
     cut = max(1, round(len(anchors) * 0.8))
     training_ids = {row["entity_id"] for row in anchors[:cut]}
@@ -147,7 +149,7 @@ def main():
         "threshold": threshold, "threshold_extra": threshold_extra, "validation_candidate_recall": retained / true_count if true_count else None,
         "validation_oracle_macro_f0.5": macro_score(validation_truth,
             {id_: ids & candidate_map[id_] for id_, ids in validation_truth.items()}),
-        "validation_by_country": {}, "seed": SEED,
+        "validation_by_country": {}, "seed": args.seed,
         "note": "Threshold tuned on this holdout; use a separate holdout for an unbiased final estimate. "
                 "Reduced target pools are not representative of full-data quality."
     }
@@ -159,7 +161,7 @@ def main():
     model = {"version": 2, "features": FEATURE_NAMES, **train_model(all_examples),
              "threshold": threshold, "threshold_extra": threshold_extra,
              "max_candidates": args.max_candidates,
-             "max_postings": args.max_postings, "seed": SEED,
+             "max_postings": args.max_postings, "seed": args.seed,
              "training_scope": metrics["scope"], "license": "MIT"}
     (args.work_dir / "model.json").write_text(json.dumps(model, indent=2) + "\n")
     # For each miss, say whether blocking never retrieved it or the classifier rejected it,

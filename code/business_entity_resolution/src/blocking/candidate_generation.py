@@ -6,7 +6,7 @@ import sqlite3
 from collections import deque
 from pathlib import Path
 
-from .blocking import keys, retrieval_score
+from .blocking import ADDRESS_ROUTES, keys, retrieval_score, score_parts
 from .normalize import prepare
 from ..config import records, MAX_CANDIDATES, MAX_POSTINGS
 
@@ -16,7 +16,7 @@ def source_signature(paths):
              "mtime_ns": Path(p).stat().st_mtime_ns} for p in paths]
 
 
-SCHEMA = "4"
+SCHEMA = "6"
 
 
 def key_hash(key):
@@ -114,24 +114,65 @@ class CandidateIndex:
             raise ValueError("Index is incomplete or belongs to another split")
 
     def candidates(self, row, max_candidates=MAX_CANDIDATES, max_postings=MAX_POSTINGS):
-        ids = set()
+        """Union of hits from keys with <= max_postings postings, ranked, capped at max_candidates.
+        Part of the budget is reserved for the best name-only and address-only candidates, so a
+        record found through its address (other script, alias name) is not crowded out by
+        similar-name distractors. Each candidate carries its retrieval evidence in "_ev":
+        [keys that found it, smallest posting count among them, found by address, found by name]."""
+        evidence = {}
         for key in keys(row):
             hits = self.db.execute("SELECT rid FROM postings WHERE key=? LIMIT ?",
                                    (key_hash(key), max_postings + 1)).fetchall()
             # Ignore overly broad keys rather than arbitrarily taking their first hits.
-            if len(hits) <= max_postings:
-                ids.update(item[0] for item in hits)
-        ids = sorted(ids)
+            if len(hits) > max_postings:
+                continue
+            by_address = json.loads(key)[1] in ADDRESS_ROUTES
+            for (rid,) in hits:
+                ev = evidence.setdefault(rid, [0, max_postings + 1, 0, 0])
+                ev[0] += 1
+                ev[1] = min(ev[1], len(hits))
+                ev[2 if by_address else 3] = 1
+        ids = sorted(evidence)
         candidates = []
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
-            candidates.extend(json.loads(payload) for (payload,) in self.db.execute(
-                f"SELECT payload FROM records WHERE rid IN ({','.join('?' * len(chunk))})", chunk))
-        candidates.sort(key=lambda item: (-retrieval_score(row, item), item["entity_id"]))
+            for rid, payload in self.db.execute(
+                    f"SELECT rid, payload FROM records WHERE rid IN ({','.join('?' * len(chunk))})", chunk):
+                item = json.loads(payload)
+                item["_ev"] = evidence[rid]
+                candidates.append(item)
         unique = {}
-        for item in candidates:  # a repeated source ID must not appear twice in the output
+        for item in sorted(candidates, key=lambda c: c["entity_id"]):   # one entry per source ID
             unique.setdefault(item["entity_id"], item)
-        return list(unique.values())[:max_candidates]
+        pool = list(unique.values())
+        parts = {c["entity_id"]: score_parts(row, c) for c in pool}
+        combined = lambda c: (-(2 * parts[c["entity_id"]][0] + parts[c["entity_id"]][1]), c["entity_id"])
+        reserve = max_candidates // 6
+        chosen = {c["entity_id"]: c for c in sorted(pool, key=combined)[:max_candidates - 2 * reserve]}
+        for rank in (lambda c: (-parts[c["entity_id"]][0], c["entity_id"]),     # best names
+                     lambda c: (-parts[c["entity_id"]][1], c["entity_id"])):    # best addresses
+            added = 0
+            for c in sorted(pool, key=rank):
+                if added >= reserve or len(chosen) >= max_candidates:
+                    break
+                if c["entity_id"] not in chosen:
+                    chosen[c["entity_id"]] = c
+                    added += 1
+        for c in sorted(pool, key=combined):
+            if len(chosen) >= max_candidates:
+                break
+            chosen.setdefault(c["entity_id"], c)
+        return sorted(chosen.values(), key=combined)
+
+    def rows_by_id(self, ids):
+        """Prepared records for the given source IDs (one pass over the records table)."""
+        out = {}
+        for (payload,) in self.db.execute("SELECT payload FROM records"):
+            start = payload.find('"entity_id": "') + 14
+            entity = payload[start:payload.find('"', start)]
+            if entity in ids:
+                out[entity] = json.loads(payload)
+        return out
 
     def key_sizes(self, keys_, max_postings=MAX_POSTINGS):
         """Posting counts (capped at max_postings + 1) for diagnostics."""

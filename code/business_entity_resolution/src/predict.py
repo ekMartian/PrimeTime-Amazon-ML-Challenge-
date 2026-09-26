@@ -12,17 +12,21 @@ from .features import FEATURE_NAMES, candidate_features
 from .model import Scorer, select
 from .submission.build_submission import output_writers, write_row
 
-BATCH = 256   # anchors scored together: one model call per batch instead of per anchor
+BATCH = 256
+SCORE_FLOOR = 0.02   # scored pairs at or above this are saved to all_scores.tsv for re-decision   # anchors scored together: one model call per batch instead of per anchor
 
 
 def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
-    """Predict every `shards`-th test anchor starting at `shard`, writing complete TSVs."""
+    """Predict every `shards`-th test anchor starting at `shard`, writing complete TSVs plus
+    claims.tsv (anchor, record, probability) for the global assignment step."""
     model = json.loads(Path(model_path).read_text())
     scorer = Scorer(model)
     index = CandidateIndex(index_path)
     done = 0
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
     try:
-        with output_writers(output_dir) as writers:
+        with output_writers(output_dir) as writers, (Path(output_dir) / "claims.tsv").open("x") as claims, \
+                (Path(output_dir) / "scores.tsv").open("x") as saved:
             batch = []
 
             def flush():
@@ -31,6 +35,9 @@ def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
                 for row, candidates, pairs in batch:
                     scored = [(target, next(probabilities)) for target, _ in pairs]
                     picked = select(scored, model["threshold"], model.get("threshold_extra"))
+                    probs = dict(scored)
+                    claims.writelines(f"{row['entity_id']}\t{t}\t{probs[t]!r}\n" for t in sorted(picked))
+                    saved.writelines(f"{row['entity_id']}\t{t}\t{p:.5f}\n" for t, p in scored if p >= SCORE_FLOOR)
                     write_row(writers, row["entity_id"], [t["entity_id"] for t in candidates],
                               [t["entity_id"] for t in candidates if t["entity_id"] in picked])
                 batch.clear()
@@ -57,9 +64,26 @@ def _shard_job(job):
     return predict_shard(*job)
 
 
-def merge(shard_dirs, output_dir):
-    """Concatenate shard outputs (headers once) with the same partial-then-rename safety."""
+def owners(shard_dirs):
+    """Each S2/S3 record belongs to at most one S1 business (true in the training labels):
+    the most probable claimant keeps it."""
+    best = {}
+    for shard_dir in shard_dirs:
+        with (shard_dir / "claims.tsv").open() as f:
+            for line in f:
+                anchor, target, p = line.rstrip("\n").split("\t")
+                key = (float(p), anchor)
+                if target not in best or key > best[target]:
+                    best[target] = key
+    return {target: anchor for target, (_, anchor) in best.items()}
+
+
+def merge(shard_dirs, output_dir, assignment=True):
+    """Concatenate shard outputs (headers once) with the same partial-then-rename safety,
+    dropping matches that another S1 business claims with a higher probability."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    owner = owners(shard_dirs) if assignment else None
+    removed = 0
     for name in ("matching_results.tsv", "candidate_pairs.tsv"):
         final = output_dir / name
         if final.exists():
@@ -71,8 +95,16 @@ def merge(shard_dirs, output_dir):
                     header = part.readline()
                     if k == 0:
                         out.write(header)
-                    shutil.copyfileobj(part, out)
+                    if owner is None or name != "matching_results.tsv":
+                        shutil.copyfileobj(part, out)
+                        continue
+                    for line in part:
+                        anchor, _, ids = line.rstrip("\n").partition("\t")
+                        kept = [t for t in ids.split(",") if t and owner.get(t) == anchor]
+                        removed += len([t for t in ids.split(",") if t]) - len(kept)
+                        out.write(f"{anchor}\t{','.join(kept)}\n")
         partial.rename(final)
+    return removed
 
 
 def main():
@@ -84,6 +116,8 @@ def main():
     parser.add_argument("--reuse-index", action="store_true")
     parser.add_argument("--workers", type=int, default=1,
                         help="Parallel processes sharing the read-only index (CPU cores to use)")
+    parser.add_argument("--no-assignment", action="store_true",
+                        help="Keep matches claimed by several S1 businesses (disable global assignment)")
     parser.add_argument("--allow-smoke-model", action="store_true",
                         help="Explicitly allow a model trained using a reduced target pool")
     args = parser.parse_args()
@@ -106,16 +140,26 @@ def main():
         index = CandidateIndex.build(args.index, paths, workers=args.workers)
     index.close()
     source1 = test / "test_source1.tsv"
-    if args.workers == 1:
-        predict_shard(args.model, args.index, source1, args.output_dir, 0, 1)
-        return
     shard_root = args.output_dir / "shards"
     shard_dirs = [shard_root / f"shard{k}" for k in range(args.workers)]
     jobs = [(args.model, args.index, source1, shard_dirs[k], k, args.workers) for k in range(args.workers)]
-    with multiprocessing.get_context("spawn").Pool(args.workers) as pool:
-        counts = pool.map(_shard_job, jobs)
-    print(f"Predicted {sum(counts):,} anchors with {args.workers} workers; merging", flush=True)
-    merge(shard_dirs, args.output_dir)
+    if args.workers == 1:
+        counts = [predict_shard(*jobs[0])]
+    else:
+        with multiprocessing.get_context("spawn").Pool(args.workers) as pool:
+            counts = pool.map(_shard_job, jobs)
+    print(f"Predicted {sum(counts):,} anchors with {args.workers} worker(s); merging", flush=True)
+    removed = merge(shard_dirs, args.output_dir, assignment=not args.no_assignment)
+    # Keep every scored pair (p >= SCORE_FLOOR) so decision rules can be re-applied later
+    # without re-running prediction (src.reassign).
+    with (args.output_dir / "all_scores.tsv").open("w") as out:
+        out.write("source1_entity_id\tcandidate_entity_id\tprobability\n")
+        for shard_dir in shard_dirs:
+            with (shard_dir / "scores.tsv").open() as part:
+                shutil.copyfileobj(part, out)
+    (args.output_dir / "model_used.json").write_text(args.model.read_text())
+    if not args.no_assignment:
+        print(f"Global assignment removed {removed:,} matches claimed with higher probability elsewhere", flush=True)
     shutil.rmtree(shard_root)
 
 

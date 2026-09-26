@@ -11,8 +11,10 @@ from .blocking.blocking import keys
 from .blocking.normalize import prepare
 from .config import records, truth_rows, SEED, MAX_CANDIDATES, MAX_POSTINGS
 from .evaluate import macro_score
-from .features import FEATURE_NAMES, candidate_features
-from .model import Scorer, fit, fit_lgbm, lightgbm_available, select
+from .features import FEATURE_GROUPS, FEATURE_NAMES, candidate_features
+from .competition import competing_claims, rival_probabilities
+from .ownership import DISABLED, decide, tune
+from .model import Scorer, assign, fit, fit_lgbm, lightgbm_available, mask, select
 
 
 def sample_anchors(path, count, seed=SEED):
@@ -68,6 +70,14 @@ def main():
     parser.add_argument("--epochs", type=int, default=20, help="Logistic regression only")
     parser.add_argument("--seed", type=int, default=SEED,
                         help="Which businesses are sampled and held out; change it for a fresh, unseen holdout")
+    parser.add_argument("--folds", type=int, default=5, help="Out-of-fold models for threshold selection")
+    parser.add_argument("--exclude-features", default="components",
+                        help="Comma-separated feature names or groups (components, names_min, context, evidence) "
+                             "to switch off. Default: components (no measured gain on real data). Pass '' for none.")
+    parser.add_argument("--ownership", type=int, choices=[0, 1], default=1,
+                        help="Tune and measure record-level ownership decisions (needs --competition 1)")
+    parser.add_argument("--competition", type=int, choices=[0, 1], default=1,
+                        help="Simulate test-time global assignment against rival S1 businesses (1 = on)")
     parser.add_argument("--workers", type=int, default=1,
                         help="CPU cores for index building and featurization (results are identical)")
     parser.add_argument("--model", choices=["auto", "lgbm", "logistic"], default="auto",
@@ -80,6 +90,16 @@ def main():
     elif args.model == "lgbm" and not lightgbm_available():
         parser.error("LightGBM is not installed: pip install lightgbm (or use --model logistic)")
     print(f"Classifier: {args.model}", flush=True)
+    excluded = []
+    for item in filter(None, (x.strip() for x in args.exclude_features.split(","))):
+        names = FEATURE_GROUPS.get(item, [item])
+        unknown = [n for n in names if n not in FEATURE_NAMES]
+        if unknown:
+            parser.error(f"Unknown feature(s) or group: {unknown}")
+        excluded.extend(n for n in names if n not in excluded)
+    if excluded:
+        print(f"Ablation: switched off {len(excluded)} features: {', '.join(excluded)}", flush=True)
+    excluded_idx = [FEATURE_NAMES.index(n) for n in excluded]
     if min(args.max_anchors, args.max_candidates, args.max_postings, args.epochs, args.workers) <= 0:
         parser.error("Counts must be positive")
     if args.negative_limit is not None and args.negative_limit < 0:
@@ -99,76 +119,164 @@ def main():
                                  [train / f"train_source{s}.tsv" for s in (2, 3)],
                                  keep_ids=keep, negative_limit=args.negative_limit, workers=args.workers)
     index.close()
+    # Evaluation protocol: 20% of sampled businesses form an AUDIT set that no decision ever
+    # sees (its errors are not written out). The other 80% (DEV) get out-of-fold probabilities
+    # from K models, each trained without that fold; thresholds are chosen on those. The final
+    # model is trained on all DEV pairs and scored once on AUDIT: the honest estimate.
     rng = random.Random(args.seed)
     rng.shuffle(anchors)
     cut = max(1, round(len(anchors) * 0.8))
-    training_ids = {row["entity_id"] for row in anchors[:cut]}
-    validation_truth = {row["entity_id"]: truth[row["entity_id"]] for row in anchors[cut:]}
-    training, validation, all_examples = [], {}, []
-    candidate_map = {}
+    dev_rows, audit_rows = anchors[:cut], anchors[cut:]
+    folds = max(2, min(args.folds, len(dev_rows) // 10 or 2))
+    fold_of = {row["entity_id"]: i % folds for i, row in enumerate(dev_rows)}
+    audit_ids = {row["entity_id"] for row in audit_rows}
     featurized = featurize_all(args.work_dir / "train.sqlite", anchors, args.max_candidates,
                                args.max_postings, args.workers)
-    for id_, pairs in featurized:
-        examples = [(features, int(target in truth[id_])) for target, features in pairs]
-        all_examples.extend(examples)
-        candidate_map[id_] = {target for target, _ in pairs}
-        if id_ in training_ids:
-            training.extend(examples)
-        else:
-            validation[id_] = pairs
-    def train_model(examples):
-        if args.model == "lgbm":
-            return {"model_type": "lgbm", "lgbm_model": fit_lgbm(examples)}
-        return {"model_type": "logistic", "weights": fit(examples, args.epochs)}
+    pairs_of = dict(featurized)
+    candidate_map = {id_: {t for t, _ in pairs} for id_, pairs in featurized}
+    if excluded_idx:
+        featurized = [(id_, [(t, mask(f, excluded_idx)) for t, f in pairs]) for id_, pairs in featurized]
+    pairs_of = dict(featurized)
+    examples_of = {id_: [(f, int(t in truth[id_])) for t, f in pairs] for id_, pairs in featurized}
 
-    print(f"Training {args.model} on {len(training):,} pairs", flush=True)
-    scorer = Scorer(train_model(training))
-    scored = {id_: list(zip([target for target, _ in pairs], scorer.score([f for _, f in pairs])))
-              for id_, pairs in validation.items()}
+    def train_model(ids):
+        examples = [ex for id_ in ids for ex in examples_of[id_]]
+        if args.model == "lgbm":
+            return {"model_type": "lgbm", "lgbm_model": fit_lgbm(examples, args.workers)}, len(examples)
+        return {"model_type": "logistic", "weights": fit(examples, args.epochs)}, len(examples)
+
+    def score(model, ids):
+        scorer = Scorer(model)
+        return {id_: list(zip([t for t, _ in pairs_of[id_]], scorer.score([f for _, f in pairs_of[id_]])))
+                for id_ in ids}
+
+    scored = {}
+    for k in range(folds):
+        train_ids = [id_ for id_, f in fold_of.items() if f != k]
+        model_k, n = train_model(train_ids)
+        print(f"Fold {k + 1}/{folds}: trained {args.model} on {n:,} pairs", flush=True)
+        scored.update(score(model_k, [id_ for id_, f in fold_of.items() if f == k]))
+    dev_truth = {id_: truth[id_] for id_ in fold_of}
+    audit_truth = {id_: truth[id_] for id_ in audit_ids}
+
     # Two thresholds: one for the single most likely candidate, one for any extra matches.
     # Coarse grid first, then a finer grid around the best pair; ties prefer higher thresholds.
     def search(grid_top, grid_extra, best):
         for t in grid_top:
             for e in grid_extra:
-                score = macro_score(validation_truth, {id_: select(pairs, t, e) for id_, pairs in scored.items()})
-                if score > best[0] or (score == best[0] and (t, e) > best[1:]):
-                    best = (score, t, e)
+                value = macro_score(dev_truth, {id_: select(pairs, t, e) for id_, pairs in scored.items()})
+                if value > best[0] or (value == best[0] and (t, e) > best[1:]):
+                    best = (value, t, e)
         return best
-    coarse = [i / 20 for i in range(21)]
-    best_score, threshold, threshold_extra = search(coarse, coarse, (-1.0, 1.0, 1.0))
+    grid = [i / 20 for i in range(21)]
+    dev_score, threshold, threshold_extra = search(grid, grid, (-1.0, 1.0, 1.0))
     fine = lambda c: [round(c + i / 100, 2) for i in range(-5, 6) if 0 <= c + i / 100 <= 1]
-    best_score, threshold, threshold_extra = search(fine(threshold), fine(threshold_extra),
-                                                    (best_score, threshold, threshold_extra))
-    predictions = {id_: select(pairs, threshold, threshold_extra) for id_, pairs in scored.items()}
-    true_count = sum(len(ids) for ids in validation_truth.values())
-    retained = sum(len(ids & candidate_map[id_]) for id_, ids in validation_truth.items())
-    metrics = {
-        "scope": "SMOKE_ONLY_REDUCED_TARGET_POOL" if args.negative_limit is not None else "full_target_pool_sampled_anchors",
-        "sampled_anchors": len(anchors), "validation_anchors": len(validation_truth),
-        "model_type": args.model, "training_pairs": len(training), "validation_macro_f0.5": best_score,
-        "threshold": threshold, "threshold_extra": threshold_extra, "validation_candidate_recall": retained / true_count if true_count else None,
-        "validation_oracle_macro_f0.5": macro_score(validation_truth,
-            {id_: ids & candidate_map[id_] for id_, ids in validation_truth.items()}),
-        "validation_by_country": {}, "seed": args.seed,
-        "note": "Threshold tuned on this holdout; use a separate holdout for an unbiased final estimate. "
-                "Reduced target pools are not representative of full-data quality."
-    }
-    for country in sorted({row["country"] for row in anchors[cut:]}):
-        subset = {row["entity_id"]: truth[row["entity_id"]] for row in anchors[cut:] if row["country"] == country}
-        metrics["validation_by_country"][country] = macro_score(subset, predictions)
-    # Refit on all sampled anchors after selecting the threshold; no test labels used.
-    print(f"Refitting on all {len(all_examples):,} pairs", flush=True)
-    model = {"version": 2, "features": FEATURE_NAMES, **train_model(all_examples),
+    dev_score, threshold, threshold_extra = search(fine(threshold), fine(threshold_extra),
+                                                   (dev_score, threshold, threshold_extra))
+    dev_pred = {id_: select(pairs, threshold, threshold_extra) for id_, pairs in scored.items()}
+
+    final, n_final = train_model(list(fold_of))
+    print(f"Final model: {args.model} on {n_final:,} dev pairs", flush=True)
+    audit_scored = score(final, sorted(audit_ids))
+    audit_pred = {id_: select(pairs, threshold, threshold_extra) for id_, pairs in audit_scored.items()}
+    audit_prob = {id_: dict(pairs) for id_, pairs in audit_scored.items()}
+    model = {"version": 2, "features": FEATURE_NAMES, **final, "excluded_features": excluded,
              "threshold": threshold, "threshold_extra": threshold_extra,
-             "max_candidates": args.max_candidates,
-             "max_postings": args.max_postings, "seed": args.seed,
-             "training_scope": metrics["scope"], "license": "MIT"}
+             "max_candidates": args.max_candidates, "max_postings": args.max_postings, "seed": args.seed,
+             "training_scope": "SMOKE_ONLY_REDUCED_TARGET_POOL" if args.negative_limit is not None
+             else "full_target_pool_sampled_anchors", "license": "MIT"}
     (args.work_dir / "model.json").write_text(json.dumps(model, indent=2) + "\n")
-    # For each miss, say whether blocking never retrieved it or the classifier rejected it,
-    # and for blocking misses, why: no shared key, shared keys all too common, or cut by the cap.
+
+    # Global assignment: a record claimed by several S1 businesses stays with the most probable.
+    # Within the audit sample, then against other S1 businesses from the whole S1 file.
+    assigned = assign(audit_pred, audit_prob)
+    claims, rivals = [], 0
+    if args.competition and audit_rows:
+        wanted = {t for targets in audit_pred.values() for t in targets}
+        index = CandidateIndex(args.work_dir / "train.sqlite")
+        target_rows = {}
+        for row in audit_rows:
+            for cand in index.candidates(row, args.max_candidates, args.max_postings):
+                if cand["entity_id"] in wanted:
+                    target_rows[cand["entity_id"]] = cand
+        index.close()
+        print(f"Competition: scanning all S1 records for rival claims on {len(target_rows):,} predicted records",
+              flush=True)
+        claims, rivals = competing_claims(train / "train_source1.tsv", args.work_dir / "train.sqlite", model,
+                                          target_rows, audit_ids, args.workers)
+        assigned = assign(audit_pred, audit_prob, claims)
+
+    # Record-level ownership: every record has at most one owner, so a plausible record whose most
+    # probable claimant is this business can be accepted below the per-business threshold.
+    # Rivals come from the whole S1 file; tuned on dev (out-of-fold), measured once on audit.
+    ownership = None
+    if args.competition and args.ownership and audit_rows:
+        plausible = {t for pairs in list(scored.values()) + list(audit_scored.values()) for t, p in pairs if p >= 0.1}
+        index = CandidateIndex(args.work_dir / "train.sqlite")
+        target_rows = index.rows_by_id(plausible)
+        index.close()
+        print(f"Ownership: scoring rival S1 businesses for {len(target_rows):,} plausible records", flush=True)
+        rival_best, n_rivals = rival_probabilities(train / "train_source1.tsv", args.work_dir / "train.sqlite",
+                                                   model, target_rows, set(truth), args.workers)
+        params, dev_own, dev_base = tune(dev_truth, scored, threshold, threshold_extra, rival_best)
+        audit_base_pred = decide(audit_scored, threshold, threshold_extra, DISABLED, rival_best=rival_best)
+        audit_own_pred = decide(audit_scored, threshold, threshold_extra, params, rival_best=rival_best)
+        ownership = {"params": params, "rival_s1_scored": n_rivals, "plausible_records": len(target_rows),
+                     "dev_base": dev_base, "dev_tuned": dev_own,
+                     "audit_base": macro_score(audit_truth, audit_base_pred),
+                     "audit_ownership": macro_score(audit_truth, audit_own_pred),
+                     "matches_added_on_audit": sum(len(audit_own_pred[i] - audit_base_pred[i]) for i in audit_truth)}
+        model["ownership"] = params
+        (args.work_dir / "model.json").write_text(json.dumps(model, indent=2) + "\n")
+
+    def summary(truth_, pred_):
+        return {"macro_f0.5": macro_score(truth_, pred_),
+                "by_country": {c: macro_score({i: truth_[i] for i in truth_ if country_of[i] == c}, pred_)
+                               for c in sorted({country_of[i] for i in truth_})}}
+    country_of = {row["entity_id"]: row["country"] for row in anchors}
+
+    def recall(truth_):
+        total = sum(len(ids) for ids in truth_.values())
+        return sum(len(ids & candidate_map[i]) for i, ids in truth_.items()) / total if total else None
+
+    oracle = lambda truth_: macro_score(truth_, {i: ids & candidate_map[i] for i, ids in truth_.items()})
+    audit = summary(audit_truth, audit_pred)
+    audit_assigned = summary(audit_truth, assigned)
+    metrics = {
+        "scope": model["training_scope"], "sampled_anchors": len(anchors), "seed": args.seed,
+        "model_type": args.model, "folds": folds, "excluded_features": excluded, "dev_anchors": len(dev_truth), "audit_anchors": len(audit_truth),
+        "threshold": threshold, "threshold_extra": threshold_extra,
+        "dev_oof_macro_f0.5": dev_score,
+        "audit_macro_f0.5": audit["macro_f0.5"], "audit_by_country": audit["by_country"],
+        "audit_macro_f0.5_assigned": audit_assigned["macro_f0.5"],
+        "audit_by_country_assigned": audit_assigned["by_country"],
+        "assignment": {"rival_s1_scored": rivals, "rival_claims": len(claims),
+                       "matches_removed": sum(len(audit_pred[i] - assigned[i]) for i in audit_pred)},
+        "ownership": ownership,
+        "dev_candidate_recall": recall(dev_truth), "audit_candidate_recall": recall(audit_truth),
+        "dev_oracle_macro_f0.5": oracle(dev_truth), "audit_oracle_macro_f0.5": oracle(audit_truth),
+        # Kept for tools that read the old names: these are the honest AUDIT values.
+        "validation_macro_f0.5": audit["macro_f0.5"], "validation_candidate_recall": recall(audit_truth),
+        "validation_oracle_macro_f0.5": oracle(audit_truth),
+        "note": "Thresholds chosen on dev out-of-fold predictions; audit anchors are never used for any "
+                "decision and their errors are not written out. Reduced target pools are easier than the full pool.",
+    }
+    from .evaluate import entity_score
+    (args.work_dir / "anchor_scores.json").write_text(json.dumps({
+        "seed": args.seed,
+        "dev_oof": {i: entity_score(dev_truth[i], dev_pred[i]) for i in sorted(dev_truth)},
+        "audit": {i: entity_score(audit_truth[i], audit_pred[i]) for i in sorted(audit_truth)},
+        "audit_assigned": {i: entity_score(audit_truth[i], assigned[i]) for i in sorted(audit_truth)},
+        **({"audit_base_rivals": {i: entity_score(audit_truth[i], audit_base_pred[i]) for i in sorted(audit_truth)},
+            "audit_ownership": {i: entity_score(audit_truth[i], audit_own_pred[i]) for i in sorted(audit_truth)}}
+           if ownership else {}),
+    }) + "\n")
+
+    # Error analysis uses DEV (out-of-fold) errors only. For each miss: rejected (with its
+    # probability) or not retrieved, and why: no shared key / keys too common / cut by the cap.
     probabilities = {id_: dict(pairs) for id_, pairs in scored.items()}
     anchor_rows = {row["entity_id"]: row for row in anchors}
-    not_retrieved = {t: id_ for id_, ids in validation_truth.items() for t in ids - candidate_map[id_]}
+    not_retrieved = {t: id_ for id_, ids in dev_truth.items() for t in ids - candidate_map[id_]}
     reasons, found = {}, {}
     if not_retrieved:
         for source in (train / "train_source2.tsv", train / "train_source3.tsv"):
@@ -189,25 +297,26 @@ def main():
                 reasons[target] = "cut by candidate limit"
         index.close()
     errors = []
-    for id_, ids in validation_truth.items():
-        if predictions[id_] == ids:
+    for id_, ids in dev_truth.items():
+        if dev_pred[id_] == ids:
             continue
-        missed = ids - predictions[id_]
-        errors.append({"source1_entity_id": id_,
-                       "false_positives": sorted(predictions[id_] - ids),
+        missed = ids - dev_pred[id_]
+        errors.append({"source1_entity_id": id_, "score_lost": round(1 - entity_score(ids, dev_pred[id_]), 4),
+                       "false_positives": sorted(dev_pred[id_] - ids),
                        "false_negatives": sorted(missed),
                        "missed_not_retrieved": {t: reasons.get(t, "") for t in sorted(missed - candidate_map[id_])},
                        "missed_rejected": {t: round(probabilities[id_][t], 3) for t in sorted(missed & candidate_map[id_])},
-                       "wrong_probability": {t: round(probabilities[id_][t], 3) for t in sorted(predictions[id_] - ids)}})
-    (args.work_dir / "validation_errors.json").write_text(json.dumps(errors[:200], indent=2, ensure_ascii=False) + "\n")
+                       "wrong_probability": {t: round(probabilities[id_][t], 3) for t in sorted(dev_pred[id_] - ids)}})
+    errors.sort(key=lambda e: -e["score_lost"])
+    (args.work_dir / "validation_errors.json").write_text(json.dumps(errors[:300], indent=2, ensure_ascii=False) + "\n")
     lost = sum(len(e["false_negatives"]) for e in errors)
-    not_retrieved = sum(len(e["missed_not_retrieved"]) for e in errors)
-    metrics["missed_matches"] = {"total": lost, "not_retrieved_by_blocking": not_retrieved,
-                                 "retrieved_but_rejected": lost - not_retrieved,
-                                 "not_retrieved_reasons": dict(Counter(reasons.values()))}
+    not_retrieved_count = sum(len(e["missed_not_retrieved"]) for e in errors)
+    metrics["dev_missed_matches"] = {"total": lost, "not_retrieved_by_blocking": not_retrieved_count,
+                                     "retrieved_but_rejected": lost - not_retrieved_count,
+                                     "not_retrieved_reasons": dict(Counter(reasons.values())),
+                                     "wrong_matches": sum(len(e["false_positives"]) for e in errors)}
     (args.work_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
     print(json.dumps(metrics, indent=2))
-
 
 if __name__ == "__main__":
     main()

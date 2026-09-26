@@ -2,7 +2,7 @@
 
     python3 -m src.show_errors --run artifacts/medium-XXXX --data-dir /path/to/dataset [--limit 60]
 
-For each anchor: MISSED lines are true matches the model did not predict, marked
+Errors are from the dev set (out-of-fold), sorted by score lost. For each anchor: MISSED lines are true matches the model did not predict, marked
 [not retrieved] (blocking never proposed them) or [rejected p=0.31] (scored too low);
 WRONG lines are predicted non-matches with their probability. A summary follows.
 """
@@ -38,6 +38,7 @@ def main():
 
     stats = Counter()
     for e in errors:
+        stats["score lost (sum over listed)"] += e.get("score_lost", 0)
         rejected = e.get("missed_rejected", {})
         not_retrieved = e.get("missed_not_retrieved", {})
         stats["missed not retrieved"] += len(not_retrieved)
@@ -52,7 +53,7 @@ def main():
             stats[f"missed from {id_[:2]}"] += 1
     for e in errors[:args.limit]:
         print("=" * 110)
-        line("ANCHOR", e["source1_entity_id"])
+        line("ANCHOR", e["source1_entity_id"], f"[lost {e['score_lost']:.2f}]" if "score_lost" in e else "")
         rejected = e.get("missed_rejected", {})
         why = e.get("missed_not_retrieved", {})
         why = why if isinstance(why, dict) else {}
@@ -69,7 +70,7 @@ def main():
     print("=" * 110)
     print(f"Summary over {len(errors)} anchors with errors:")
     for key, value in sorted(stats.items()):
-        print(f"  {key:32} {value}")
+        print(f"  {key:32} {round(value, 2) if isinstance(value, float) else value}")
 
 
 if __name__ == "__main__":

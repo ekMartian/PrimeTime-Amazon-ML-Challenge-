@@ -62,17 +62,27 @@ def keys(row):
     # Name-free address keys: find matches whose name is in another script or entirely
     # different ("Veoriza" at the anchor's exact address).
     longest_numbers = sorted(numbers(row["address"]), key=lambda t: (-len(t), t))[:2]
-    padded = f" {row['address']} "
-    state = next((t for t in STATE_JOINED if f" {t} " in padded), None)
+    state = row["state"]
     for number in longest_numbers:
         for word in address_words(row["address"])[:2]:
             raw.add(("addr", number, word))
         if state and len(number) >= 2:
             raw.add(("num_state", number, state))   # R.S.No.6264 ... Gujarat, whatever the street words
+    # Compound keys: a common name word becomes specific again when tied to a place
+    # ("sai" alone is too common; "sai" at house 121, in Kolhapur or in Maharashtra is not).
+    by_length = sorted({s for s in row["skel"].split() if len(s) >= 2}, key=lambda t: (-len(t), t))
+    if row.get("house_main"):
+        for s in by_length[:2]:
+            raw.add(("skel_house", s, row["house_main"]))
+    places = sorted(row.get("locality", []), key=lambda t: (-len(t), t))
+    if by_length and places:
+        raw.add(("skel_loc", by_length[0], places[0]))
+    if name and row.get("state"):
+        raw.add(("name_state", " ".join(sorted(set(row["skel"].split()))), row["state"]))
     return sorted(json.dumps((row["country"],) + key, ensure_ascii=False) for key in raw)
 
 
-STATE_JOINED = sorted(STATE_NAMES, key=len, reverse=True)
+ADDRESS_ROUTES = {"addr", "num_state"}
 
 
 def overlap(a, b):
@@ -85,10 +95,16 @@ def number_overlap(left, right):
     return len(a & b) / len(a | b) if a and b else 0.0
 
 
-def retrieval_score(left, right):
-    """Cheap ranking before the candidate cap: name agreement (best of words, spelling skeleton,
-    sound code, or squashed name) counts double, then address words and address numbers."""
+def score_parts(left, right):
+    """Name agreement (best of words, spelling skeleton, sound code, squashed name) and
+    address agreement (words + numbers), each in 0..1 / 0..2."""
     name = max(overlap(left["core"], right["core"]), overlap(left["skel"], right["skel"]),
                overlap(left["coarse"], right["coarse"]),
                float(bool(joined_names(left["core"]) & joined_names(right["core"]))))
-    return 2 * name + overlap(left["address"], right["address"]) + number_overlap(left, right)
+    return name, overlap(left["address"], right["address"]) + number_overlap(left, right)
+
+
+def retrieval_score(left, right):
+    """Cheap ranking before the candidate cap: name counts double, then address."""
+    name, address = score_parts(left, right)
+    return 2 * name + address

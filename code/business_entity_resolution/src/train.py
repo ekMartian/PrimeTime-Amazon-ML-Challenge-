@@ -1,11 +1,13 @@
 """Train and validate a reproducible baseline. Run from the pipeline directory."""
 import argparse
 import json
+from collections import Counter
 import multiprocessing
 import random
 from pathlib import Path
 
 from .blocking.candidate_generation import CandidateIndex
+from .blocking.blocking import keys
 from .blocking.normalize import prepare
 from .config import records, truth_rows, SEED, MAX_CANDIDATES, MAX_POSTINGS
 from .evaluate import macro_score
@@ -160,8 +162,30 @@ def main():
              "max_postings": args.max_postings, "seed": SEED,
              "training_scope": metrics["scope"], "license": "MIT"}
     (args.work_dir / "model.json").write_text(json.dumps(model, indent=2) + "\n")
-    # For each miss, say whether blocking never retrieved it or the classifier rejected it.
+    # For each miss, say whether blocking never retrieved it or the classifier rejected it,
+    # and for blocking misses, why: no shared key, shared keys all too common, or cut by the cap.
     probabilities = {id_: dict(pairs) for id_, pairs in scored.items()}
+    anchor_rows = {row["entity_id"]: row for row in anchors}
+    not_retrieved = {t: id_ for id_, ids in validation_truth.items() for t in ids - candidate_map[id_]}
+    reasons, found = {}, {}
+    if not_retrieved:
+        for source in (train / "train_source2.tsv", train / "train_source3.tsv"):
+            for raw in records(source):
+                if raw["entity_id"] in not_retrieved:
+                    found[raw["entity_id"]] = prepare(raw)
+        index = CandidateIndex(args.work_dir / "train.sqlite")
+        for target, anchor_id in not_retrieved.items():
+            if target not in found:
+                reasons[target] = "not in index"
+                continue
+            shared = set(keys(anchor_rows[anchor_id])) & set(keys(found[target]))
+            if not shared:
+                reasons[target] = "no shared key"
+            elif all(n > args.max_postings for n in index.key_sizes(shared, args.max_postings).values()):
+                reasons[target] = "shared keys too common"
+            else:
+                reasons[target] = "cut by candidate limit"
+        index.close()
     errors = []
     for id_, ids in validation_truth.items():
         if predictions[id_] == ids:
@@ -170,14 +194,15 @@ def main():
         errors.append({"source1_entity_id": id_,
                        "false_positives": sorted(predictions[id_] - ids),
                        "false_negatives": sorted(missed),
-                       "missed_not_retrieved": sorted(missed - candidate_map[id_]),
+                       "missed_not_retrieved": {t: reasons.get(t, "") for t in sorted(missed - candidate_map[id_])},
                        "missed_rejected": {t: round(probabilities[id_][t], 3) for t in sorted(missed & candidate_map[id_])},
                        "wrong_probability": {t: round(probabilities[id_][t], 3) for t in sorted(predictions[id_] - ids)}})
     (args.work_dir / "validation_errors.json").write_text(json.dumps(errors[:200], indent=2, ensure_ascii=False) + "\n")
     lost = sum(len(e["false_negatives"]) for e in errors)
     not_retrieved = sum(len(e["missed_not_retrieved"]) for e in errors)
     metrics["missed_matches"] = {"total": lost, "not_retrieved_by_blocking": not_retrieved,
-                                 "retrieved_but_rejected": lost - not_retrieved}
+                                 "retrieved_but_rejected": lost - not_retrieved,
+                                 "not_retrieved_reasons": dict(Counter(reasons.values()))}
     (args.work_dir / "metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
     print(json.dumps(metrics, indent=2))
 

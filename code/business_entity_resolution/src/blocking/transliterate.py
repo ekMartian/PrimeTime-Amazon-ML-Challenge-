@@ -50,6 +50,7 @@ def has_indic(text):
 def transliterate(text):
     if not has_indic(text):
         return text
+    text = text.replace("\u0d31\u0d4d\u0d31", "\u0d1f\u0d4d\u0d1f")   # Malayalam റ്റ is "tt"
     chars = [_to_devanagari(c) for c in text]
     origin = [ord(c) for c in text]
     out = []

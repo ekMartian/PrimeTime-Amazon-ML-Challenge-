@@ -7,9 +7,10 @@ FEATURE_NAMES = ["name_exact", "core_exact", "name_jaccard", "name_sequence",
                  "name_trigrams", "address_exact", "address_jaccard",
                  "address_sequence", "number_jaccard", "number_conflict",
                  "name_missing", "address_missing", "name_address_interaction",
-                 "skeleton_jaccard", "number_digit_dropped", "number_near_miss",
-                 "number_transposed", "extra_words_candidate", "extra_words_anchor",
-                 "nospace_match", "skeleton_trigrams", "state_match", "state_conflict",
+                 "skeleton_jaccard", "number_digit_dropped", "number_closeness",
+                 "number_transposed", "number_digit_edits", "extra_words_candidate", "extra_words_anchor",
+                 "nospace_match", "skeleton_trigrams", "coarse_jaccard", "acronym_match",
+                 "state_match", "state_conflict", "anchor_address_empty", "candidate_address_empty",
                  "candidate_from_s3",
                  "retrieval_score", "is_best_candidate", "gap_to_best"]
 STATE_TOKENS = {w for name in STATE_NAMES for w in name.split()}
@@ -28,30 +29,47 @@ def trigram_jaccard(a, b):
     return len(ta & tb) / len(ta | tb) if ta and tb else 0.0
 
 
+def edit_distance(a, b):
+    previous = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        current = [i]
+        for j, cb in enumerate(b, 1):
+            current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
+        previous = current
+    return previous[-1]
+
+
 def dropped_digit(long, short):
     return len(long) == len(short) + 1 and any(long[:i] + long[i + 1:] == short for i in range(len(long)))
 
 
 def number_relations(na, nb):
-    """How the address numbers relate: a dropped digit (111 vs 11) is typical of a typo in a
-    true match; a small gap between equal-length numbers (6428 vs 6419) is typical of a
-    neighbouring business; swapped digits (56 vs 65) could be either."""
-    dropped = near = swapped = 0.0
+    """How the closest pair of differing address numbers relates. Real data has both true
+    matches with small typos (3770 vs 3769, 111 vs 11) and neighbouring businesses
+    (31 vs 40, 96 vs 105), so the model gets graded values rather than a yes/no flag:
+    dropped digit, closeness 1/(1+gap), swapped digits, and digit edits (0..1)."""
+    dropped = closeness = swapped = 0.0
+    edits = 1.0
     for a in na:
         for b in nb:
-            if a == b:
+            if a == b or len(a) > 9 or len(b) > 9:
                 continue
             if dropped_digit(a, b) or dropped_digit(b, a):
                 dropped = 1.0
-            if len(a) == len(b) and abs(int(a) - int(b)) <= 20:
-                near = 1.0
+            closeness = max(closeness, 1 / (1 + abs(int(a) - int(b))))
             if sorted(a) == sorted(b):
                 swapped = 1.0
-    return dropped, near, swapped
+            edits = min(edits, edit_distance(a, b) / 3)
+    return dropped, closeness, swapped, min(edits, 1.0)
 
 
 def states(address):
     return {t for t in address.split() if t in STATE_TOKENS}
+
+
+def acronym(core):
+    words = core.split()
+    return "".join(w[0] for w in words) if len(words) >= 2 else ""
 
 
 def pair_features(a, b):
@@ -61,6 +79,8 @@ def pair_features(a, b):
     na, nb = numbers(a["address"]), numbers(b["address"])
     skel_a, skel_b = set(a["skel"].split()), set(b["skel"].split())
     joined_a, joined_b = a["core"].replace(" ", ""), b["core"].replace(" ", "")
+    initials_a, initials_b = acronym(a["core"]), acronym(b["core"])
+    is_acronym = float(bool(initials_a) and initials_a == joined_b or bool(initials_b) and initials_b == joined_a)
     if joined_a and joined_a == joined_b:
         nospace = 1.0
     elif min(len(joined_a), len(joined_b)) >= 6 and (joined_a in joined_b or joined_b in joined_a):
@@ -80,7 +100,9 @@ def pair_features(a, b):
             *number_relations(na, nb),
             min(len(skel_b - skel_a), 3) / 3, min(len(skel_a - skel_b), 3) / 3,
             nospace, trigram_jaccard(a["skel"].replace(" ", ""), b["skel"].replace(" ", "")),
+            overlap(a["coarse"], b["coarse"]), is_acronym,
             float(bool(sa & sb)), float(bool(sa and sb) and not sa & sb),
+            float(not a["address"]), float(not b["address"]),
             float(b["entity_id"].startswith("S3"))]
 
 

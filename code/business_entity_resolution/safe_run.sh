@@ -12,7 +12,7 @@ MODEL="${MODEL:-auto}"              # auto (LightGBM if installed) | lgbm | logi
 CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 DEFAULT_WORKERS=$(( CORES > 3 ? CORES - 2 : 1 )); [ "$DEFAULT_WORKERS" -gt 8 ] && DEFAULT_WORKERS=8
 WORKERS="${WORKERS:-$DEFAULT_WORKERS}"   # CPU cores to use (default: all but 2, at most 8)
-BYTES_PER_RECORD=2300               # measured ~1.5-2.1 KB of index per target record, plus margin
+BYTES_PER_RECORD=2800               # measured ~1.8-2.5 KB of index per target record, plus margin
 
 set -eo pipefail
 die(){ echo; echo "STOPPED: $*"; exit 1; }

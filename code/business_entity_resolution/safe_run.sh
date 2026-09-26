@@ -3,7 +3,8 @@
 # awake, runs at low priority, and deletes the large temporary index afterwards.
 #
 # Usage (from anywhere inside the repository):
-#   bash code/business_entity_resolution/safe_run.sh small | medium | full | predict MODEL.json
+#   bash code/business_entity_resolution/safe_run.sh small | medium | full | predict MODEL.json | submit
+#   submit = full training, then prediction with that model, then copy both TSVs into output/
 # Settings (put before the command, e.g.  ANCHORS=10000 WORKERS=6 bash .../safe_run.sh full):
 MIN_FREE_GB="${MIN_FREE_GB:-8}"     # stop if free disk drops below this
 MAX_RAM_GB="${MAX_RAM_GB:-6}"       # stop if the job (all its processes) uses more RAM than this
@@ -12,6 +13,7 @@ MODEL="${MODEL:-auto}"              # auto (LightGBM if installed) | lgbm | logi
 POOL="${POOL:-1500000}"             # "medium": how many target records to search (full data = 10.3M)
 MEDIUM_ANCHORS="${MEDIUM_ANCHORS:-10000}"  # "medium": how many businesses to sample (20% become the audit set)
 SEED="${SEED:-2026}"
+COMPETITION="${COMPETITION:-1}"     # 1 = also measure global assignment against rival S1 (training only)
 EXCLUDE="${EXCLUDE-components}"     # feature groups to switch off (default: components; EXCLUDE= for none)                # which businesses are sampled/held out; change for a fresh holdout
 CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 DEFAULT_WORKERS=$(( CORES > 3 ? CORES - 2 : 1 )); [ "$DEFAULT_WORKERS" -gt 8 ] && DEFAULT_WORKERS=8
@@ -35,13 +37,28 @@ CODE="$REPO/code/business_entity_resolution"
 [ -s "$CODE/src/train.py" ] || die "Code not found (or empty) at $CODE — run git pull, or set REPO=/path/to/repo"
 [ -f "$DATA/train/train_source1.tsv" ] || die "Dataset not found at $DATA (set DATA=/path/to/dataset)"
 case "$MODEL_JSON" in ""|/*) ;; *) MODEL_JSON="$PWD/$MODEL_JSON" ;; esac
+if [ "$MODE" = submit ]; then
+  SELF="$CODE/safe_run.sh"; ROOT="${WORK_ROOT:-$CODE/artifacts}"
+  echo "==== SUBMIT: step 1/2 full training ===="
+  REPO="$REPO" DATA="$DATA" COMPETITION="${COMPETITION_FULL:-0}" bash "$SELF" full || die "Full training failed; nothing submitted."
+  M="$(ls -td "$ROOT"/full-*/ | head -1)model.json"
+  echo "==== SUBMIT: step 2/2 prediction with $M ===="
+  REPO="$REPO" DATA="$DATA" bash "$SELF" predict "$M" || die "Prediction failed; the trained model is kept at $M"
+  P="$(ls -td "$ROOT"/predict-*/ | head -1)"
+  mkdir -p "$REPO/output"
+  cp "$P/output/matching_results.tsv" "$P/output/candidate_pairs.tsv" "$REPO/output/"
+  echo; echo "==== SUBMISSION READY ===="
+  echo "Upload: $REPO/output/matching_results.tsv   (candidate_pairs.tsv is next to it for the ZIP)"
+  echo "Full-pool audit score of this model: $(python3 -c "import json;m=json.load(open('${M%model.json}metrics.json'));print(round(m['audit_macro_f0.5'],4))")"
+  exit 0
+fi
 cd "$CODE"
 RUN="${WORK_ROOT:-$CODE/artifacts}/$MODE-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$RUN/tmp"
 export TMPDIR="$RUN/tmp" SQLITE_TMPDIR="$RUN/tmp" PYTHONUNBUFFERED=1
 free_gb(){ df -k "$RUN" | awk 'NR==2{printf "%d", $4/1048576}'; }
 lines(){ local n=0 f; for f in "$@"; do n=$((n + $(wc -l < "$f"))); done; echo "$n"; }
-TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL" --workers "$WORKERS" --seed "$SEED" --exclude-features "$EXCLUDE")
+TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL" --workers "$WORKERS" --seed "$SEED" --exclude-features "$EXCLUDE" --competition "$COMPETITION")
 
 case "$MODE" in
   small)  NEED_GB=2
@@ -57,7 +74,7 @@ case "$MODE" in
           CMD=(python3 -m src.predict --data-dir "$DATA" --model "$MODEL_JSON" --index "$RUN/test.sqlite"
                --output-dir "$RUN/output" --workers "$WORKERS")
           [ "${ALLOW_SMOKE:-0}" = 1 ] && CMD+=(--allow-smoke-model) ;;
-  *) die "Use: small | medium | full | predict MODEL.json" ;;
+  *) die "Use: small | medium | full | predict MODEL.json | submit" ;;
 esac
 
 FREE=$(free_gb)

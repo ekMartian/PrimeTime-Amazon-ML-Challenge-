@@ -157,6 +157,23 @@ class PipelineTests(unittest.TestCase):
         self.assertIn("connecticut", prepare(row("S2-5", "x", "1 Main St, Hartford, CT", "US"))["address"])
         self.assertEqual(prepare(row("S3-6", "x", "Bombay, MH", "India"))["address"], "mumbai maharashtra")
 
+    def test_parallel_index_build_is_identical(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "s2.tsv"
+            with source.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=list(row("S2-0")), delimiter="\t")
+                writer.writeheader()
+                writer.writerows(row(f"S2-{i}", f"Business {i} Traders", f"{i} Market Road", "India")
+                                 for i in range(5000))
+            dumps = []
+            for workers in (1, 3):
+                index = CandidateIndex.build(root / f"w{workers}.sqlite", [source], workers=workers)
+                dumps.append([list(index.db.execute(f"SELECT * FROM {t} ORDER BY 1, 2"))
+                              for t in ("records", "postings")])
+                index.close()
+            self.assertEqual(dumps[0], dumps[1])
+
     def test_number_relations(self):
         self.assertEqual(number_relations({"111"}, {"11"}), (1.0, 0.0, 0.0))    # dropped digit: typo
         self.assertEqual(number_relations({"6428"}, {"6419"}), (0.0, 1.0, 0.0))  # neighbouring number

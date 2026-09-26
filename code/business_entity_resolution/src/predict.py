@@ -103,7 +103,7 @@ def main():
         index = CandidateIndex(args.index)
         index.validate_sources(paths)
     else:
-        index = CandidateIndex.build(args.index, paths)
+        index = CandidateIndex.build(args.index, paths, workers=args.workers)
     index.close()
     source1 = test / "test_source1.tsv"
     if args.workers == 1:

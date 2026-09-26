@@ -1,6 +1,7 @@
 """Train and validate a reproducible baseline. Run from the pipeline directory."""
 import argparse
 import json
+import multiprocessing
 import random
 from pathlib import Path
 
@@ -25,6 +26,34 @@ def sample_anchors(path, count):
     return [prepare(row) for row in sample]
 
 
+def featurize(job):
+    """Candidates and features for a chunk of anchors (runs in a worker when --workers > 1)."""
+    index_path, anchors, max_candidates, max_postings = job
+    index = CandidateIndex(index_path)
+    try:
+        return [(row["entity_id"], candidate_features(row, index.candidates(row, max_candidates, max_postings)))
+                for row in anchors]
+    finally:
+        index.close()
+
+
+def featurize_all(index_path, anchors, max_candidates, max_postings, workers):
+    size = 250
+    jobs = [(index_path, anchors[i:i + size], max_candidates, max_postings) for i in range(0, len(anchors), size)]
+    results, done = [], 0
+    pool = multiprocessing.get_context("spawn").Pool(workers) if workers > 1 else None
+    try:
+        for chunk in (pool.imap(featurize, jobs) if pool else map(featurize, jobs)):
+            results.extend(chunk)
+            done += len(chunk)
+            print(f"Featurized {done:,}/{len(anchors):,} anchors", flush=True)
+    finally:
+        if pool:
+            pool.close()
+            pool.join()
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", required=True, type=Path, help="Directory containing train/ and test/")
@@ -35,6 +64,8 @@ def main():
     parser.add_argument("--max-candidates", type=int, default=MAX_CANDIDATES)
     parser.add_argument("--max-postings", type=int, default=MAX_POSTINGS)
     parser.add_argument("--epochs", type=int, default=20, help="Logistic regression only")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="CPU cores for index building and featurization (results are identical)")
     parser.add_argument("--model", choices=["auto", "lgbm", "logistic"], default="auto",
                         help="auto = LightGBM when installed, otherwise logistic regression")
     args = parser.parse_args()
@@ -45,7 +76,7 @@ def main():
     elif args.model == "lgbm" and not lightgbm_available():
         parser.error("LightGBM is not installed: pip install lightgbm (or use --model logistic)")
     print(f"Classifier: {args.model}", flush=True)
-    if min(args.max_anchors, args.max_candidates, args.max_postings, args.epochs) <= 0:
+    if min(args.max_anchors, args.max_candidates, args.max_postings, args.epochs, args.workers) <= 0:
         parser.error("Counts must be positive")
     if args.negative_limit is not None and args.negative_limit < 0:
         parser.error("negative-limit must be nonnegative")
@@ -62,7 +93,8 @@ def main():
     print(f"Sampled {len(anchors):,} anchors; {len(keep):,} true targets", flush=True)
     index = CandidateIndex.build(args.work_dir / "train.sqlite",
                                  [train / f"train_source{s}.tsv" for s in (2, 3)],
-                                 keep_ids=keep, negative_limit=args.negative_limit)
+                                 keep_ids=keep, negative_limit=args.negative_limit, workers=args.workers)
+    index.close()
     rng = random.Random(SEED)
     rng.shuffle(anchors)
     cut = max(1, round(len(anchors) * 0.8))
@@ -70,10 +102,9 @@ def main():
     validation_truth = {row["entity_id"]: truth[row["entity_id"]] for row in anchors[cut:]}
     training, validation, all_examples = [], {}, []
     candidate_map = {}
-    for i, row in enumerate(anchors):
-        id_ = row["entity_id"]
-        candidates = index.candidates(row, args.max_candidates, args.max_postings)
-        pairs = candidate_features(row, candidates)
+    featurized = featurize_all(args.work_dir / "train.sqlite", anchors, args.max_candidates,
+                               args.max_postings, args.workers)
+    for id_, pairs in featurized:
         examples = [(features, int(target in truth[id_])) for target, features in pairs]
         all_examples.extend(examples)
         candidate_map[id_] = {target for target, _ in pairs}
@@ -81,9 +112,6 @@ def main():
             training.extend(examples)
         else:
             validation[id_] = pairs
-        if (i + 1) % 250 == 0:
-            print(f"Featurized {i + 1:,}/{len(anchors):,} anchors", flush=True)
-    index.close()
     def train_model(examples):
         if args.model == "lgbm":
             return {"model_type": "lgbm", "lgbm_model": fit_lgbm(examples)}

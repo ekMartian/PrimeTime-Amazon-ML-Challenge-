@@ -9,7 +9,9 @@ MIN_FREE_GB="${MIN_FREE_GB:-8}"     # stop if free disk drops below this
 MAX_RAM_GB="${MAX_RAM_GB:-6}"       # stop if the job (all its processes) uses more RAM than this
 ANCHORS="${ANCHORS:-20000}"         # training businesses sampled in "full" mode
 MODEL="${MODEL:-auto}"              # auto (LightGBM if installed) | lgbm | logistic
-WORKERS="${WORKERS:-4}"             # parallel processes for "predict"
+CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
+DEFAULT_WORKERS=$(( CORES > 3 ? CORES - 2 : 1 )); [ "$DEFAULT_WORKERS" -gt 8 ] && DEFAULT_WORKERS=8
+WORKERS="${WORKERS:-$DEFAULT_WORKERS}"   # CPU cores to use (default: all but 2, at most 8)
 BYTES_PER_RECORD=2300               # measured ~1.5-2.1 KB of index per target record, plus margin
 
 set -eo pipefail
@@ -35,7 +37,7 @@ mkdir -p "$RUN/tmp"
 export TMPDIR="$RUN/tmp" SQLITE_TMPDIR="$RUN/tmp" PYTHONUNBUFFERED=1
 free_gb(){ df -k "$RUN" | awk 'NR==2{printf "%d", $4/1048576}'; }
 lines(){ local n=0 f; for f in "$@"; do n=$((n + $(wc -l < "$f"))); done; echo "$n"; }
-TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL")
+TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL" --workers "$WORKERS")
 
 case "$MODE" in
   small)  NEED_GB=2
@@ -56,7 +58,7 @@ esac
 
 FREE=$(free_gb)
 echo "Free disk: ${FREE} GB | this step needs about ${NEED_GB} GB + ${MIN_FREE_GB} GB safety margin"
-echo "RAM cap for the job: ${MAX_RAM_GB} GB | output folder: $RUN"
+echo "RAM cap for the job: ${MAX_RAM_GB} GB | workers: $WORKERS of $CORES cores | output folder: $RUN"
 if [ "$FREE" -lt $((NEED_GB + MIN_FREE_GB)) ]; then
   rm -rf "$RUN"
   die "Not enough free disk for '$MODE' (need ~$((NEED_GB + MIN_FREE_GB)) GB, have $FREE GB). Nothing was run.
@@ -104,6 +106,6 @@ fi
 cleanup
 [ "$MODE" = predict ] || [ -f "$RUN/model.json" ] || die "No model was produced. Is your code copy out of date? (git pull)"
 echo; echo "==== DONE: $MODE ===="; ls -la "$RUN"
-[ -f "$RUN/metrics.json" ] && python3 -c "import json;m=json.load(open('$RUN/metrics.json'));print('model:',m.get('model_type'),'| validation F0.5:',round(m['validation_macro_f0.5'],4),'| recall:',round(m['validation_candidate_recall'],4),'| oracle:',round(m['validation_oracle_macro_f0.5'],4));print('by country:',m['validation_by_country']);print('misses:',m.get('missed_matches'))"
+[ -f "$RUN/metrics.json" ] && echo "Inspect errors: python3 -m src.show_errors --run $RUN --data-dir $DATA | less" && python3 -c "import json;m=json.load(open('$RUN/metrics.json'));print('model:',m.get('model_type'),'| validation F0.5:',round(m['validation_macro_f0.5'],4),'| recall:',round(m['validation_candidate_recall'],4),'| oracle:',round(m['validation_oracle_macro_f0.5'],4));print('by country:',m['validation_by_country']);print('misses:',m.get('missed_matches'))"
 [ "$MODE" = predict ] && echo "Submission files: $RUN/output/  (copy them to the repo's output/ folder)"
 echo "Free disk now: $(free_gb) GB"

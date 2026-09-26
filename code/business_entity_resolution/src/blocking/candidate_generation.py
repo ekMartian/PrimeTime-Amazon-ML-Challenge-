@@ -1,7 +1,9 @@
 """Disk-backed inverted index. SQLite keeps full source data out of Python RAM."""
 import hashlib
 import json
+import multiprocessing
 import sqlite3
+from collections import deque
 from pathlib import Path
 
 from .blocking import keys, retrieval_score
@@ -23,13 +25,54 @@ def key_hash(key):
     return int.from_bytes(hashlib.blake2b(key.encode(), digest_size=8).digest(), "big", signed=True)
 
 
+def _index_batch(rows):
+    """Worker side of the index build: the CPU-heavy part (normalize, transliterate, keys)."""
+    out = []
+    for raw in rows:
+        row = prepare(raw)
+        out.append((json.dumps(row, ensure_ascii=False), [key_hash(key) for key in keys(row)]))
+    return out
+
+
+def _raw_batches(paths, keep_ids, negative_limit, size=2000):
+    batch, negatives = [], 0
+    for source in paths:
+        for raw in records(source):
+            if negative_limit is not None and raw["entity_id"] not in (keep_ids or set()):
+                if negatives >= negative_limit:
+                    continue
+                negatives += 1
+            batch.append(raw)
+            if len(batch) >= size:
+                yield batch
+                batch = []
+    if batch:
+        yield batch
+
+
+def _prepared_batches(batches, workers):
+    """Yield prepared batches in input order; with workers > 1 at most a few batches are
+    in flight at once, so memory stays flat however large the input is."""
+    if workers <= 1:
+        yield from map(_index_batch, batches)
+        return
+    with multiprocessing.get_context("spawn").Pool(workers) as pool:
+        pending = deque()
+        for batch in batches:
+            pending.append(pool.apply_async(_index_batch, (batch,)))
+            if len(pending) >= workers * 3:
+                yield pending.popleft().get()
+        while pending:
+            yield pending.popleft().get()
+
+
 class CandidateIndex:
     def __init__(self, path):
         self.db = sqlite3.connect(str(path))
         self.db.execute("PRAGMA cache_size=-65536")
 
     @classmethod
-    def build(cls, path, paths, keep_ids=None, negative_limit=None):
+    def build(cls, path, paths, keep_ids=None, negative_limit=None, workers=1):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
@@ -40,20 +83,14 @@ class CandidateIndex:
             CREATE TABLE postings (key INTEGER NOT NULL, rid INTEGER NOT NULL);
             CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         """)
-        n = negatives = 0
+        n = 0
         try:
-            for source in paths:
-                for raw in records(source):
-                    if negative_limit is not None and raw["entity_id"] not in (keep_ids or set()):
-                        if negatives >= negative_limit:
-                            continue
-                        negatives += 1
-                    row = prepare(raw)
+            batches = _raw_batches(paths, keep_ids, negative_limit)
+            for prepared in _prepared_batches(batches, workers):
+                for payload, hashes in prepared:
                     n += 1
-                    obj.db.execute("INSERT INTO records VALUES (?, ?)",
-                                   (n, json.dumps(row, ensure_ascii=False)))
-                    obj.db.executemany("INSERT INTO postings VALUES (?, ?)",
-                                       ((key_hash(key), n) for key in keys(row)))
+                    obj.db.execute("INSERT INTO records VALUES (?, ?)", (n, payload))
+                    obj.db.executemany("INSERT INTO postings VALUES (?, ?)", ((h, n) for h in hashes))
                     if n % 25000 == 0:
                         obj.db.commit()
                         print(f"Indexed {n:,} target records", flush=True)

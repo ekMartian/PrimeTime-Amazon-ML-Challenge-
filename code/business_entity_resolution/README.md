@@ -48,7 +48,8 @@ python3 -m src.train \
 Omitting `--negative-limit` indexes **all training S2/S3 records**. The classifier
 uses all retrieved pairs for the sampled S1 anchors. Increase `--max-anchors` for
 more training coverage after profiling memory and runtime. The 80/20 holdout splits
-complete anchors, then searches thresholds 0.00–1.00 in increments of 0.01. It does
+complete anchors, then searches two thresholds (one for each anchor's most likely
+candidate, one for any additional matches) on a 0.05 grid refined to 0.01. It does
 not split pairs randomly. Retrieval misses count as false negatives during scoring.
 
 The work directory contains `train.sqlite`, `model.json`, `metrics.json`, and up to
@@ -122,6 +123,23 @@ Standalone evaluation accepts a complete predictions file for the provided truth
 python3 -m src.evaluate --truth path/to/heldout_truth.tsv --predictions path/to/heldout_predictions.tsv
 ```
 
-The baseline has 13 features plus one bias (14 learned parameters), trained only on
+The default classifier is LightGBM gradient-boosted trees (MIT, 400 trees of up to 63 leaves) over
+27 pair features; `--model logistic` selects the dependency-free logistic regression (28 learned
+parameters). Both are trained only on
 challenge labels. New baseline code and generated weights are MIT licensed as
 specified in `LICENSE`; the supplied challenge validator retains its original terms.
+
+## Classifier and parallel prediction
+
+Install the optional classifier with `pip install lightgbm` (on some Macs LightGBM also needs
+`brew install libomp`, or use `conda install -c conda-forge lightgbm`). `src.train --model auto`
+(the default) uses LightGBM when it is importable and logistic regression otherwise; the choice is
+recorded in `metrics.json` and `model.json`.
+
+`src.predict --workers N` builds the test index once, then scores every N-th anchor in each of N
+processes that share the read-only index, and merges the shards. Output rows are identical to a
+single-worker run (row order differs, which the format allows).
+
+`validation_errors.json` lists up to 200 held-out errors. Each miss is split into
+`missed_not_retrieved` (blocking never proposed it) and `missed_rejected` (proposed, but scored
+below threshold, with its probability); `metrics.json` totals both under `missed_matches`.

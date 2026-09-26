@@ -43,8 +43,20 @@ postings, then keep up to 60 records ranked by twice name-token Jaccard plus
 address-token Jaccard. The final capped list is exactly the set scored by the model.
 
 - **Blocking keys used:** Normalized country combined with sorted full core name,
-  up to six longest name tokens, four-character token prefixes/suffixes, and
-  name-prefix/address-number combinations (up to three numeric address tokens).
+  sorted consonant-skeleton name (spelling variants such as Krishna/Krisna agree),
+  up to six longest name tokens, four-character token prefixes/suffixes,
+  name-prefix/address-number combinations (up to three numeric address tokens), and
+  pairs of the four longest skeleton name tokens (selective even when single common
+  words exceed the posting cap). Keys are stored as 64-bit hashes to keep the index
+  small. Name-free address keys (longest address numbers × longest distinctive address
+  words) retrieve matches whose names differ or are in another script, and a no-space
+  name key matches website-style names ("UROLOGYREGIONALGROUP.COM").
+  Normalization transliterates Indian scripts (Devanagari table; Bengali, Gurmukhi,
+  Gujarati, Oriya, Tamil, Telugu, Kannada and Malayalam via their parallel Unicode layout)
+  into Latin, strips accents on Latin letters, "M/s", titles, web suffixes and legal forms
+  (including French and transliterated Hindi ones), unifies Shree/Shri/Sri, joins initials
+  (M.G. → mg), strips leading zeros from numbers, and maps state codes/native-script state
+  names, renamed cities and country spellings to one form.
 - **Candidate pairs generated:** Full test total not measured yet.
 - **Recall monitoring:** Held-out candidate recall and oracle macro F0.5 are reported.
   Recall is not guaranteed. Common-key suppression, candidate caps, inconsistent
@@ -59,14 +71,22 @@ address-token Jaccard. The final capped list is exactly the set scored by the mo
   SequenceMatcher ratio, and character-trigram Jaccard.
 - Address features: exact normalized agreement, token Jaccard, SequenceMatcher
   ratio, numeric-token overlap, and numeric conflict.
-- Other: missing-name/address indicators and name/address overlap interaction.
+- Other: missing-name/address indicators, name/address overlap interaction, and
+  consonant-skeleton name Jaccard.
+- Numbers: dropped-digit relation (typo), near-miss relation (neighbouring business),
+  swapped digits; names: extra-word counts in each direction, no-space equality/containment,
+  skeleton trigram similarity; state match/conflict; candidate source (S2/S3).
+- Candidate-context: retrieval score, whether the candidate has the anchor's best
+  retrieval score, and its gap to that best score.
 
-**Model type:** Logistic regression, 13 features plus bias, implemented in Python's
+**Model type:** LightGBM gradient-boosted trees (MIT; 400 trees, 63 leaves, learning rate 0.05,
+fixed settings) over 27 features; fallback logistic regression, 27 features plus bias, implemented in Python's
 standard library; deterministic shuffled SGD with L2 regularization of weights.
 New code and generated weights use MIT; no pretrained model is used.
 **Threshold selection method:** Sample S1 entities using seeded reservoir sampling;
 split anchors 80/20; train on retrieved labeled pairs from the 80%; maximize exact
-macro F0.5 on the 20% over thresholds 0.00–1.00 in steps of 0.01. Ties favor higher
+macro F0.5 on the 20% over two thresholds: one for the anchor's most likely candidate
+and one for additional matches (0.05 grid, refined in 0.01 steps). Ties favor higher
 thresholds. Refit on all sampled anchors for export. A second untouched holdout is
 still needed for an unbiased final estimate; refitting may change calibration.
 

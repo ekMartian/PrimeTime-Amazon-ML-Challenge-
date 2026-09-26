@@ -9,6 +9,8 @@ MIN_FREE_GB="${MIN_FREE_GB:-8}"     # stop if free disk drops below this
 MAX_RAM_GB="${MAX_RAM_GB:-6}"       # stop if the job (all its processes) uses more RAM than this
 ANCHORS="${ANCHORS:-20000}"         # training businesses sampled in "full" mode
 MODEL="${MODEL:-auto}"              # auto (LightGBM if installed) | lgbm | logistic
+POOL="${POOL:-1500000}"             # "medium": how many target records to search (full data = 10.3M)
+MEDIUM_ANCHORS="${MEDIUM_ANCHORS:-2000}"   # "medium": how many businesses to sample
 SEED="${SEED:-2026}"                # which businesses are sampled/held out; change for a fresh holdout
 CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 DEFAULT_WORKERS=$(( CORES > 3 ? CORES - 2 : 1 )); [ "$DEFAULT_WORKERS" -gt 8 ] && DEFAULT_WORKERS=8
@@ -43,8 +45,8 @@ TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL
 case "$MODE" in
   small)  NEED_GB=2
           CMD=("${TRAIN[@]}" --max-anchors 200 --negative-limit 4000 --epochs 15) ;;
-  medium) NEED_GB=$(( (1500000 * BYTES_PER_RECORD) / 1073741824 + 1 ))
-          CMD=("${TRAIN[@]}" --max-anchors 2000 --negative-limit 1500000 --epochs 20) ;;
+  medium) NEED_GB=$(( (POOL * BYTES_PER_RECORD) / 1073741824 + 1 ))
+          CMD=("${TRAIN[@]}" --max-anchors "$MEDIUM_ANCHORS" --negative-limit "$POOL" --epochs 20) ;;
   full)   echo "Counting training records to estimate disk use..."
           NEED_GB=$(( $(lines "$DATA"/train/train_source2.tsv "$DATA"/train/train_source3.tsv) * BYTES_PER_RECORD / 1073741824 + 1 ))
           CMD=("${TRAIN[@]}" --max-anchors "$ANCHORS" --max-candidates 60 --max-postings 200 --epochs 20) ;;

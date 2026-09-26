@@ -10,8 +10,9 @@ MAX_RAM_GB="${MAX_RAM_GB:-6}"       # stop if the job (all its processes) uses m
 ANCHORS="${ANCHORS:-20000}"         # training businesses sampled in "full" mode
 MODEL="${MODEL:-auto}"              # auto (LightGBM if installed) | lgbm | logistic
 POOL="${POOL:-1500000}"             # "medium": how many target records to search (full data = 10.3M)
-MEDIUM_ANCHORS="${MEDIUM_ANCHORS:-2000}"   # "medium": how many businesses to sample
-SEED="${SEED:-2026}"                # which businesses are sampled/held out; change for a fresh holdout
+MEDIUM_ANCHORS="${MEDIUM_ANCHORS:-10000}"  # "medium": how many businesses to sample (20% become the audit set)
+SEED="${SEED:-2026}"
+EXCLUDE="${EXCLUDE:-}"              # ablation: feature groups to switch off, e.g. EXCLUDE=components                # which businesses are sampled/held out; change for a fresh holdout
 CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 DEFAULT_WORKERS=$(( CORES > 3 ? CORES - 2 : 1 )); [ "$DEFAULT_WORKERS" -gt 8 ] && DEFAULT_WORKERS=8
 WORKERS="${WORKERS:-$DEFAULT_WORKERS}"   # CPU cores to use (default: all but 2, at most 8)
@@ -40,7 +41,7 @@ mkdir -p "$RUN/tmp"
 export TMPDIR="$RUN/tmp" SQLITE_TMPDIR="$RUN/tmp" PYTHONUNBUFFERED=1
 free_gb(){ df -k "$RUN" | awk 'NR==2{printf "%d", $4/1048576}'; }
 lines(){ local n=0 f; for f in "$@"; do n=$((n + $(wc -l < "$f"))); done; echo "$n"; }
-TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL" --workers "$WORKERS" --seed "$SEED")
+TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL" --workers "$WORKERS" --seed "$SEED" --exclude-features "$EXCLUDE")
 
 case "$MODE" in
   small)  NEED_GB=2
@@ -109,6 +110,15 @@ fi
 cleanup
 [ "$MODE" = predict ] || [ -f "$RUN/model.json" ] || die "No model was produced. Is your code copy out of date? (git pull)"
 echo; echo "==== DONE: $MODE ===="; ls -la "$RUN"
-[ -f "$RUN/metrics.json" ] && echo "Inspect errors: python3 -m src.show_errors --run $RUN --data-dir $DATA | less" && python3 -c "import json;m=json.load(open('$RUN/metrics.json'));print('model:',m.get('model_type'),'| validation F0.5:',round(m['validation_macro_f0.5'],4),'| recall:',round(m['validation_candidate_recall'],4),'| oracle:',round(m['validation_oracle_macro_f0.5'],4));print('by country:',m['validation_by_country']);print('misses:',m.get('missed_matches'))"
+[ -f "$RUN/metrics.json" ] && echo "Inspect errors: python3 -m src.show_errors --run $RUN --data-dir $DATA | less" && python3 -c "
+import json; m = json.load(open('$RUN/metrics.json'))
+print('model:', m['model_type'], '| seed:', m['seed'], '| dev', m['dev_anchors'], '/ audit', m['audit_anchors'], 'businesses')
+print('AUDIT F0.5 (honest): %.4f | with global assignment: %.4f' % (m['audit_macro_f0.5'], m['audit_macro_f0.5_assigned']))
+print('dev out-of-fold F0.5: %.4f | thresholds: %s / %s' % (m['dev_oof_macro_f0.5'], m['threshold'], m['threshold_extra']))
+print('recall dev/audit: %.4f / %.4f | oracle dev/audit: %.4f / %.4f' % (m['dev_candidate_recall'], m['audit_candidate_recall'], m['dev_oracle_macro_f0.5'], m['audit_oracle_macro_f0.5']))
+print('audit by country:', {k: round(v, 4) for k, v in m['audit_by_country'].items()})
+print('assignment:', m['assignment'])
+print('dev misses:', m['dev_missed_matches'])"
+[ -f "$RUN/metrics.json" ] && echo "Compare with an earlier run on the same seed/size: python3 -m src.compare_runs <old run folder> $RUN"
 [ "$MODE" = predict ] && echo "Submission files: $RUN/output/  (copy them to the repo's output/ folder)"
 echo "Free disk now: $(free_gb) GB"

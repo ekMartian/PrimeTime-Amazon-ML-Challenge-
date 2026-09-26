@@ -1,4 +1,5 @@
 """Unicode-aware normalization; never discard a record based on country."""
+import re
 import unicodedata
 
 from .transliterate import transliterate
@@ -93,33 +94,114 @@ def clean_tokens(tokens):
     return out
 
 
-def address_tokens(raw, country):
-    tokens = clean_tokens(normalize(raw).split())
-    out = []
-    for i, t in enumerate(tokens):
-        if t == "ct":   # Connecticut when it sits where a state goes, otherwise "court"
-            nxt = tokens[i + 1] if i + 1 < len(tokens) else ""
-            t = "connecticut" if country == "us" and (not nxt or nxt.isdigit()) else "court"
-        t = ADDRESS.get(t, t)
-        if t not in ADDRESS_NULL:
-            out.append(t)
-    return canonical_places(out, country)
+STREET_TYPES = set("""road street avenue lane drive court way place boulevard highway circle terrace parkway
+trail square marg path rue chemin allee quai impasse bd""".split())
+UNIT_MARKERS = {"unit", "apt", "apartment", "suite", "flat", "office", "room", "rm", "pmb", "box"}
+# House numbers: 540, 31b, 121/b, 4/300-5, w-242, 1228-1232; not ordinals (50th, 2nd) or units.
+HOUSE_RE = re.compile(r"(?<![a-z0-9])(?:[a-z]-?)?\d+(?!st\b|nd\b|rd\b|th\b)[a-z]?(?:[-/]\d+[a-z]?)*(?![a-z0-9])")
+UNIT_WORDS = r"\b(?:unit|apt|apartment|suite|flat|office|room|rm|pmb|box)\b"
+AFTER_UNIT_RE = re.compile(UNIT_WORDS + r"\W*(?:no\b\W*|number\b\W*)?$")
+UNIT_RE = re.compile(r"(?:" + UNIT_WORDS + r"\W*)+(?:no\b\W*|number\b\W*)?([a-z]?-?\d+[a-z0-9-]*|[a-z]{1,2}\d*)\b")
+GENERIC_PLACE = {"floor", "sector", "colony", "city", "near", "opposite", "block", "phase", "tower", "building",
+                 "district", "town", "township", "village", "area", "main", "cross", "north", "south", "east", "west"}
+BEFORE_FLOOR_RE = re.compile(r"^\W*(?:floor|flr)\b")
 
 
-def canonical_places(tokens, country):
-    """Rewrite state codes/native names and renamed cities to one spelling (country-aware)."""
-    table = dict(STATE_PHRASES.get(country, {}))
-    table.update(CITY_PHRASES)
-    out, i = [], 0
+def _strip_zeros(text):
+    return re.sub(r"(?<!\d)0+(?=\d)", "", text)
+
+
+def _lite(text):
+    """NFKC + transliteration + casefold, punctuation kept (for number patterns)."""
+    return transliterate(unicodedata.normalize("NFKC", text or "")).casefold()
+
+
+def address_parts(raw, country):
+    """Parse an address into components. State codes count only at the end of a comma-separated
+    component (Miami FL 33101, ", ME,"), so "Fl 3" stays floor and "Co Rd" stays county road.
+    Returns the flat normalized address plus state, postcode, house, units, street, locality."""
+    codes, names = STATE_CODES.get(country, {}), STATE_NAME_PHRASES.get(country, {})
+    comps = [c for c in re.split(r"[,;|\n]", raw or "") if c.strip()]
+    flat, parsed, states = [], [], []
+    postcode, units = "", set()
+    for comp in comps:
+        tokens = clean_tokens(normalize(comp).split())
+        tail = len(tokens) - 1
+        if tokens and tokens[-1].isdigit() and len(tokens) >= 2:
+            tail = len(tokens) - 2
+        # A code counts only where a state goes: not in a street line that starts with a house
+        # number ("2156 Hierarch Ct" is a court; "Miami FL 33101" and ", ME," are states).
+        street_line = bool(tokens) and any(c.isdigit() for c in tokens[0]) and tail > 0
+        code_state = codes.get(tokens[tail]) if tokens and tail >= 0 and not street_line else None
+        out = []
+        for i, t in enumerate(tokens):
+            if code_state and i == tail:
+                out.extend(code_state.split()); states.append(code_state)
+                continue
+            t = "court" if t == "ct" else ADDRESS.get(t, t)
+            if t not in ADDRESS_NULL:
+                out.append(t)
+        out, found = canonical_places(out, names)
+        states.extend(found)
+        lite = _lite(comp)
+        digits = re.findall(r"(?<!\d)\d{5,6}(?!\d)", lite)
+        has_street = any(t in STREET_TYPES for t in out)
+        if not postcode:
+            six = [d for d in digits if len(d) == 6]
+            if six and country != "us":
+                postcode = six[0]
+            elif digits and not has_street and len(digits[0]) == 5 and country != "india":
+                postcode = digits[0]
+        for m in UNIT_RE.finditer(lite):
+            units.add(_strip_zeros(m.group(1)))
+        for m in re.finditer(r"\b([0-9ivx]+)(?:st|nd|rd|th)?\s*(?:floor|flr)\b", lite):
+            units.add("floor" + _strip_zeros(m.group(1)))
+        for m in re.finditer(r"\b(?:floor|flr|fl)\.?\s*(\d{1,3})\b", lite):
+            units.add("floor" + _strip_zeros(m.group(1)))
+        flat.extend(out)
+        parsed.append((lite, out, has_street, {w for st in found + ([code_state] if code_state else []) for w in st.split()}))
+    house = ""
+    for lite, _, _, _ in sorted(parsed, key=lambda item: not item[2]):   # street components first
+        for m in HOUSE_RE.finditer(lite):
+            value = _strip_zeros(m.group(0))
+            if AFTER_UNIT_RE.search(lite[:m.start()]) or BEFORE_FLOOR_RE.match(lite[m.end():]):
+                continue
+            if value == postcode or re.fullmatch(r"[a-z]", value):
+                continue
+            house = value
+            break
+        if house:
+            break
+    street, locality = set(), set()
+    for lite, out, has_street, state_words in parsed:
+        words = {t for t in out if t.isalpha() and len(t) >= 2 and t not in STREET_TYPES and t not in UNIT_MARKERS
+                 and t not in state_words and t not in ("no", "number", "plot", "door", "po", "floor")}
+        if has_street:
+            street.update(words)            # "Main", "West", "MG" are real street names
+        else:
+            locality.update(t for t in words if len(t) >= 3 and t not in GENERIC_PLACE)
+    main = re.search(r"\d+", house)
+    return {"address": " ".join(flat), "state": states[0] if states else "", "postcode": postcode,
+            "house": house, "house_main": main.group(0) if main else "", "units": sorted(units),
+            "street": sorted(street), "locality": sorted(locality)}
+
+
+def canonical_places(tokens, table):
+    """Rewrite full/native state names and renamed cities to one spelling; report states found.
+    Longest phrases first, so "west virginia" is never read as "virginia"."""
+    table = {**table, **CITY_PHRASES}
+    out, found, i = [], [], 0
     while i < len(tokens):
         for size in (3, 2, 1):
             phrase = " ".join(tokens[i:i + size])
             if len(tokens) - i >= size and phrase in table:
                 out.extend(table[phrase].split()); i += size
+                if table[phrase] in STATE_NAMES:
+                    found.append(table[phrase])
                 break
         else:
             out.append(tokens[i]); i += 1
-    return out
+    return out, found
 
 
 def skeleton(token):
@@ -154,8 +236,9 @@ def skeleton(token):
 
 
 def unleet(token):
-    if any(c.isdigit() for c in token) and any(c.isalpha() for c in token):
-        token = token.translate(LEET)
+    letters = sum(c.isalpha() for c in token)
+    if letters >= 3 and letters > sum(c.isdigit() for c in token) > 0:
+        token = token.translate(LEET)       # C1assic, IN5URE; but 3M, B2B stay as they are
     if token.startswith("ln") and len(token) > 3:
         token = "in" + token[2:]            # lnfocom, lndo: a lowercase l typed for a capital I
     return token
@@ -186,11 +269,11 @@ def prepare(row):
     tokens = name_tokens(row["business_name"])
     name = " ".join(tokens)
     core = " ".join(t for t in tokens if t not in LEGAL) or name
-    address = address_tokens(row["business_address"], country)
+    parts = address_parts(row["business_address"], country)
     return {"entity_id": row["entity_id"], "country": country,
+            "name_min": " ".join(clean_tokens(normalize(row["business_name"]).split())),
             "name": name, "core": core, "skel": " ".join(skeleton(t) for t in core.split()),
-            "coarse": " ".join(coarse(skeleton(t)) for t in core.split()),
-            "address": " ".join(address)}
+            "coarse": " ".join(coarse(skeleton(t)) for t in core.split()), **parts}
 
 
 def _phrases(mapping):
@@ -198,9 +281,14 @@ def _phrases(mapping):
 
 
 # Lookup tables keyed on normalized text, so native-script names match after transliteration.
-_US = {**US_STATES, **{v: v for v in US_STATES.values()}}
-_IN = {**IN_STATES, **{v: v for v in IN_STATES.values()}, **IN_STATES_NATIVE}
-STATE_PHRASES = {"us": _phrases(_US), "india": _phrases(_IN)}
+# Two-letter codes are kept apart: they only count at the end of an address component.
+_IN_NAMES = {k: v for k, v in IN_STATES.items() if len(k) > 2}
+STATE_CODES = {"us": {k: v for k, v in US_STATES.items()},
+               "india": {k: v for k, v in IN_STATES.items() if len(k) == 2}}
+STATE_NAME_PHRASES = {"us": _phrases({v: v for v in US_STATES.values()}),
+                      "india": _phrases({**_IN_NAMES, **{v: v for v in IN_STATES.values()}, **IN_STATES_NATIVE})}
+STATE_PHRASES = {c: {**STATE_CODES[c], **STATE_NAME_PHRASES[c]} for c in STATE_CODES}
 CITY_PHRASES = _phrases(CITIES)
 STATE_NAMES = {name for table in STATE_PHRASES.values() for name in table.values()}
+STATE_WORDS = {w for name in STATE_NAMES for w in name.split()}
 LEGAL |= {t for phrase in LEGAL_NATIVE for t in normalize(phrase).split()}

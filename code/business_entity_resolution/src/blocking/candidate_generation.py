@@ -16,7 +16,7 @@ def source_signature(paths):
              "mtime_ns": Path(p).stat().st_mtime_ns} for p in paths]
 
 
-SCHEMA = "4"
+SCHEMA = "5"
 
 
 def key_hash(key):

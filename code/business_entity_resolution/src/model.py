@@ -43,16 +43,23 @@ def fit(examples, epochs=20):
     return weights
 
 
-def fit_lgbm(examples):
+def fit_lgbm(examples, threads=4):
     """Gradient-boosted trees; returns the model as text so it can live inside model.json."""
     import lightgbm
     import numpy
     check_labels(examples)
     x = numpy.asarray([features for features, _ in examples], dtype=numpy.float32)
     y = numpy.asarray([label for _, label in examples], dtype=numpy.float32)
-    booster = lightgbm.train(LGBM_PARAMS, lightgbm.Dataset(x, y, feature_name=FEATURE_NAMES),
-                             num_boost_round=LGBM_ROUNDS)
+    booster = lightgbm.train({**LGBM_PARAMS, "num_threads": max(1, threads)},
+                             lightgbm.Dataset(x, y, feature_name=FEATURE_NAMES), num_boost_round=LGBM_ROUNDS)
     return booster.model_to_string()
+
+
+def mask(row, excluded):
+    row = list(row)
+    for i in excluded:
+        row[i] = 0.0
+    return row
 
 
 def check_labels(examples):
@@ -65,6 +72,7 @@ class Scorer:
 
     def __init__(self, model):
         self.kind = model.get("model_type", "logistic")
+        self.excluded = [FEATURE_NAMES.index(f) for f in model.get("excluded_features", [])]
         if self.kind == "lgbm":
             import lightgbm
             import numpy
@@ -77,6 +85,8 @@ class Scorer:
     def score(self, rows):
         if not rows:
             return []
+        if self.excluded:
+            rows = [mask(row, self.excluded) for row in rows]
         if self.kind == "lgbm":
             return self.booster.predict(self.numpy.asarray(rows, dtype=self.numpy.float32),
                                         num_threads=1).tolist()
@@ -92,3 +102,19 @@ def select(scored, threshold, threshold_extra=None):
     top_id, top_p = max(scored, key=lambda item: (item[1], item[0]))
     chosen = {target for target, p in scored if p >= threshold_extra and target != top_id}
     return chosen | {top_id} if top_p >= threshold else set()
+
+
+def assign(predictions, probabilities, claims=()):
+    """Each S2/S3 record belongs to at most one S1 business (true in the training labels), so a
+    record predicted for several S1 businesses is kept only for the most probable one.
+    `claims` adds (anchor, target, p) predictions from S1 businesses outside `predictions`."""
+    best = {}
+    for anchor, targets in predictions.items():
+        for target in targets:
+            p = probabilities[anchor][target]
+            if target not in best or (p, anchor) > best[target]:
+                best[target] = (p, anchor)
+    for anchor, target, p in claims:
+        if target in best and (p, anchor) > best[target]:
+            best[target] = (p, anchor)
+    return {anchor: {t for t in targets if best[t][1] == anchor} for anchor, targets in predictions.items()}

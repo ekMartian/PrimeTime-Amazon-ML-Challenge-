@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Laptop-safe runner: stops the job BEFORE the disk fills or RAM runs out, keeps the Mac
+# awake, runs at low priority, and deletes the large temporary index afterwards.
+#
+# Usage (from anywhere inside the repository):
+#   bash code/business_entity_resolution/safe_run.sh small | medium | full | predict MODEL.json
+# Settings (put before the command, e.g.  ANCHORS=10000 WORKERS=6 bash .../safe_run.sh full):
+MIN_FREE_GB="${MIN_FREE_GB:-8}"     # stop if free disk drops below this
+MAX_RAM_GB="${MAX_RAM_GB:-6}"       # stop if the job (all its processes) uses more RAM than this
+ANCHORS="${ANCHORS:-20000}"         # training businesses sampled in "full" mode
+MODEL="${MODEL:-auto}"              # auto (LightGBM if installed) | lgbm | logistic
+WORKERS="${WORKERS:-4}"             # parallel processes for "predict"
+BYTES_PER_RECORD=2300               # measured ~1.5-2.1 KB of index per target record, plus margin
+
+set -eo pipefail
+die(){ echo; echo "STOPPED: $*"; exit 1; }
+MODE="${1:-small}"; MODEL_JSON="$2"
+if [ -z "$REPO" ]; then   # the repo: current folder or a parent, else search home
+  d="$PWD"; while [ "$d" != "/" ]; do [ -f "$d/code/business_entity_resolution/src/train.py" ] && REPO="$d" && break; d=$(dirname "$d"); done
+  if [ -z "$REPO" ]; then F=$(find "$HOME" -maxdepth 8 -path '*code/business_entity_resolution/src/train.py' -not -path '*/.Trash/*' 2>/dev/null | head -1 || true); REPO="${F%/code/business_entity_resolution/src/train.py}"; fi
+fi
+if [ -z "$DATA" ]; then   # the dataset folder (the one containing train/ and test/)
+  T=$(find "$HOME/Desktop" "$HOME/Downloads" "$HOME/Documents" "$REPO" -maxdepth 6 -name train_source1.tsv -path '*/train/*' \
+      -not -path '*/artifacts/*' 2>/dev/null | head -1 || true)
+  [ -n "$T" ] && DATA=$(dirname "$(dirname "$T")")
+fi
+echo "Code:    $REPO"; echo "Dataset: $DATA"
+CODE="$REPO/code/business_entity_resolution"
+[ -s "$CODE/src/train.py" ] || die "Code not found (or empty) at $CODE — run git pull, or set REPO=/path/to/repo"
+[ -f "$DATA/train/train_source1.tsv" ] || die "Dataset not found at $DATA (set DATA=/path/to/dataset)"
+case "$MODEL_JSON" in ""|/*) ;; *) MODEL_JSON="$PWD/$MODEL_JSON" ;; esac
+cd "$CODE"
+RUN="${WORK_ROOT:-$CODE/artifacts}/$MODE-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$RUN/tmp"
+export TMPDIR="$RUN/tmp" SQLITE_TMPDIR="$RUN/tmp" PYTHONUNBUFFERED=1
+free_gb(){ df -k "$RUN" | awk 'NR==2{printf "%d", $4/1048576}'; }
+lines(){ local n=0 f; for f in "$@"; do n=$((n + $(wc -l < "$f"))); done; echo "$n"; }
+TRAIN=(python3 -m src.train --data-dir "$DATA" --work-dir "$RUN" --model "$MODEL")
+
+case "$MODE" in
+  small)  NEED_GB=2
+          CMD=("${TRAIN[@]}" --max-anchors 200 --negative-limit 4000 --epochs 15) ;;
+  medium) NEED_GB=$(( (1500000 * BYTES_PER_RECORD) / 1073741824 + 1 ))
+          CMD=("${TRAIN[@]}" --max-anchors 2000 --negative-limit 1500000 --epochs 20) ;;
+  full)   echo "Counting training records to estimate disk use..."
+          NEED_GB=$(( $(lines "$DATA"/train/train_source2.tsv "$DATA"/train/train_source3.tsv) * BYTES_PER_RECORD / 1073741824 + 1 ))
+          CMD=("${TRAIN[@]}" --max-anchors "$ANCHORS" --max-candidates 60 --max-postings 200 --epochs 20) ;;
+  predict) [ -f "$MODEL_JSON" ] || die "Give the model: bash safe_run.sh predict /path/to/model.json"
+          echo "Counting test records to estimate disk use..."
+          NEED_GB=$(( $(lines "$DATA"/test/test_source2.tsv "$DATA"/test/test_source3.tsv) * BYTES_PER_RECORD / 1073741824 + 2 ))
+          CMD=(python3 -m src.predict --data-dir "$DATA" --model "$MODEL_JSON" --index "$RUN/test.sqlite"
+               --output-dir "$RUN/output" --workers "$WORKERS")
+          [ "${ALLOW_SMOKE:-0}" = 1 ] && CMD+=(--allow-smoke-model) ;;
+  *) die "Use: small | medium | full | predict MODEL.json" ;;
+esac
+
+FREE=$(free_gb)
+echo "Free disk: ${FREE} GB | this step needs about ${NEED_GB} GB + ${MIN_FREE_GB} GB safety margin"
+echo "RAM cap for the job: ${MAX_RAM_GB} GB | output folder: $RUN"
+if [ "$FREE" -lt $((NEED_GB + MIN_FREE_GB)) ]; then
+  rm -rf "$RUN"
+  die "Not enough free disk for '$MODE' (need ~$((NEED_GB + MIN_FREE_GB)) GB, have $FREE GB). Nothing was run.
+Options: free up space, use an external drive (WORK_ROOT=/Volumes/YourDrive/primetime), or run this step on SageMaker."
+fi
+
+JOB=""
+tree_rss_kb(){   # RAM of the job and all of its child processes (prediction workers)
+  local total=0 p r
+  for p in "$1" $(pgrep -P "$1" 2>/dev/null); do
+    r=$(ps -o rss= -p "$p" 2>/dev/null | tr -d ' '); total=$((total + ${r:-0}))
+  done
+  echo "$total"
+}
+stop_job(){ [ -n "$JOB" ] || return 0; pkill -TERM -P "$JOB" 2>/dev/null || true; kill "$JOB" 2>/dev/null || true
+            sleep 2; pkill -KILL -P "$JOB" 2>/dev/null || true; kill -9 "$JOB" 2>/dev/null || true; }
+cleanup(){ rm -f "$RUN"/*.sqlite* ; rm -rf "$RUN/tmp" "$RUN/output/shards"; }
+guarded(){  # run "$@" at low priority, keep the Mac awake, watch disk + RAM every 2 s
+  nice -n 15 "$@" &
+  JOB=$!
+  command -v caffeinate >/dev/null && caffeinate -i -w "$JOB" &
+  local reason=""
+  while kill -0 "$JOB" 2>/dev/null; do
+    if [ "$(free_gb)" -lt "$MIN_FREE_GB" ]; then reason="free disk fell below ${MIN_FREE_GB} GB"
+    elif [ "$(tree_rss_kb "$JOB")" -gt $((MAX_RAM_GB * 1048576)) ]; then reason="job RAM went above ${MAX_RAM_GB} GB"; fi
+    if [ -n "$reason" ]; then
+      stop_job; cleanup
+      die "Safety stop: $reason. The job was stopped and its temporary files deleted. Your laptop is fine."
+    fi
+    sleep 2
+  done
+  local status=0; wait "$JOB" || status=$?; JOB=""; return $status
+}
+
+# Ctrl-C now stops the job and every worker it started (background jobs ignore Ctrl-C by themselves).
+trap 'echo; echo "Interrupted - stopping the job and cleaning up"; stop_job; cleanup; exit 130' INT TERM
+guarded "${CMD[@]}" || { cleanup; die "The job failed (see the error above). Temporary files deleted."; }
+
+if [ "$MODE" = predict ]; then
+  echo "Checking the submission files with the official validator..."
+  # Without --check-ids: every ID comes straight from the test files, and that check needs many GB of RAM.
+  guarded python3 -m src.submission.validate_submission --matching "$RUN/output/matching_results.tsv" \
+    --candidate "$RUN/output/candidate_pairs.tsv" --test-dir "$DATA/test" || die "Validator reported problems (see above)."
+fi
+cleanup
+[ "$MODE" = predict ] || [ -f "$RUN/model.json" ] || die "No model was produced. Is your code copy out of date? (git pull)"
+echo; echo "==== DONE: $MODE ===="; ls -la "$RUN"
+[ -f "$RUN/metrics.json" ] && python3 -c "import json;m=json.load(open('$RUN/metrics.json'));print('model:',m.get('model_type'),'| validation F0.5:',round(m['validation_macro_f0.5'],4),'| recall:',round(m['validation_candidate_recall'],4),'| oracle:',round(m['validation_oracle_macro_f0.5'],4));print('by country:',m['validation_by_country']);print('misses:',m.get('missed_matches'))"
+[ "$MODE" = predict ] && echo "Submission files: $RUN/output/  (copy them to the repo's output/ folder)"
+echo "Free disk now: $(free_gb) GB"

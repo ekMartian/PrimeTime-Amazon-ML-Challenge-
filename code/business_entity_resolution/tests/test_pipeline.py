@@ -1,4 +1,5 @@
 import csv
+import json
 import subprocess
 import sys
 import tempfile
@@ -10,8 +11,8 @@ from src.blocking.normalize import prepare
 from src.evaluate import entity_score, macro_score
 from src.blocking.blocking import keys
 from src.blocking.normalize import skeleton
-from src.features import FEATURE_NAMES, candidate_features
-from src.model import fit, probability, select
+from src.features import FEATURE_NAMES, candidate_features, number_relations
+from src.model import fit, lightgbm_available, probability, select
 from src.submission.build_submission import output_writers, write_row
 
 
@@ -37,18 +38,35 @@ class PipelineTests(unittest.TestCase):
                         f.write("source1_entity_id\tmatched_entity_ids\n")
                         for i in range(30):
                             f.write(f"S1-{i}\tS2-{i},S3-{i}\n")
-            commands = [
-                ["src.train", "--data-dir", str(root), "--work-dir", str(root / "work"),
-                 "--max-anchors", "30", "--epochs", "3"],
-                ["src.predict", "--data-dir", str(root), "--model", str(root / "work/model.json"),
-                 "--index", str(root / "test.sqlite"), "--output-dir", str(root / "out")],
-                ["src.submission.validate_submission", "--matching", str(root / "out/matching_results.tsv"),
-                 "--candidate", str(root / "out/candidate_pairs.tsv"), "--test-dir", str(root / "test"), "--check-ids"],
-            ]
-            for command in commands:
-                result = subprocess.run([sys.executable, "-m", *command], capture_output=True, text=True)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("PASS", result.stdout)
+            models = ["logistic"] + (["lgbm"] if lightgbm_available() else [])
+            for model in models:
+                work, out = root / f"work-{model}", root / f"out-{model}"
+                commands = [
+                    ["src.train", "--data-dir", str(root), "--work-dir", str(work),
+                     "--max-anchors", "30", "--epochs", "3", "--model", model],
+                    ["src.predict", "--data-dir", str(root), "--model", str(work / "model.json"),
+                     "--index", str(root / f"test-{model}.sqlite"), "--output-dir", str(out)],
+                    ["src.submission.validate_submission", "--matching", str(out / "matching_results.tsv"),
+                     "--candidate", str(out / "candidate_pairs.tsv"), "--test-dir", str(root / "test"), "--check-ids"],
+                ]
+                for command in commands:
+                    result = subprocess.run([sys.executable, "-m", *command], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("PASS", result.stdout)
+            # Parallel prediction must produce exactly the same rows as a single worker.
+            parallel = root / "out-parallel"
+            result = subprocess.run([sys.executable, "-m", "src.predict", "--data-dir", str(root),
+                                     "--model", str(root / f"work-{models[-1]}" / "model.json"),
+                                     "--index", str(root / f"test-{models[-1]}.sqlite"), "--reuse-index",
+                                     "--workers", "3", "--output-dir", str(parallel)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            for name in ("matching_results.tsv", "candidate_pairs.tsv"):
+                single = (root / f"out-{models[-1]}" / name).read_text().splitlines()
+                multi = (parallel / name).read_text().splitlines()
+                self.assertEqual(single[0], multi[0])
+                self.assertEqual(sorted(single[1:]), sorted(multi[1:]))
+            self.assertFalse((parallel / "shards").exists())
 
     def test_metric_singletons_and_macro(self):
         self.assertEqual(entity_score(set(), set()), 1)
@@ -58,7 +76,10 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(macro_score({"one": set(), "two": {"x"}}, {"one": set()}), 0.5)
 
     def test_unicode_is_preserved(self):
-        self.assertEqual(prepare(row("S1-1", name="आदित्य प्रॉपर्टीज"))["name"], "आदित्य प्रॉपर्टीज")
+        # Indian scripts are transliterated so they can match Latin-script records...
+        self.assertEqual(prepare(row("S1-1", name="आदित्य प्रॉपर्टीज"))["name"], "adity propartij")
+        # ...while other scripts keep their combining marks intact.
+        self.assertEqual(prepare(row("S1-2", name="สวัสดี"))["name"], "สวัสดี")
 
     def test_retrieval_unseen_country_and_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -111,6 +132,36 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(select(scored, 0.5, 0.95), {"a"})
         self.assertEqual(select(scored, 0.95, 0.1), set())
         self.assertEqual(select([], 0.5), set())
+
+    def test_indian_script_name_matches_english(self):
+        hindi = prepare(row("S2-1", "ग्रीन कंस्ट्रक्शन प्राइवेट लिमिटेड",
+                            "DOOR NO 330 KAMBAL WALA BAGHJANSATH ROAD, उत्तर प्रदेश", "India"))
+        english = prepare(row("S1-1", "Green Cónstruction Private Limited",
+                              "330 Kambal Wala Baghjansath Road, UP", "India"))
+        self.assertEqual(hindi["skel"], english["skel"])
+        self.assertIn("uttar pradesh", hindi["address"])
+        self.assertIn("uttar pradesh", english["address"])
+        shared = {json.loads(k)[1] for k in set(keys(hindi)) & set(keys(english))}
+        self.assertIn("full_skel", shared)
+        self.assertIn("addr", shared)
+        self.assertEqual(prepare(row("S2-2", "తెలంగాణ", "", "India"))["core"], "telangana")
+
+    def test_names_and_addresses_are_cleaned(self):
+        a = prepare(row("S1-1", "Urology Regional Group", "026 Merrick Rd, Oyster Bay, NY", "US"))
+        b = prepare(row("S2-1", "UROLOGYREGIONALGROUP.COM", "26 MERRICK ROAD, OYSTER BAY, New York", "US"))
+        self.assertEqual(a["address"], b["address"])
+        self.assertIn(json.dumps(["us", "nospace", "urologyregionalgroup"]), set(keys(a)) & set(keys(b)))
+        self.assertEqual(prepare(row("S2-2", "Bay Committee Llc (ID: 16341)", "N/A", "US"))["core"], "bay committee")
+        self.assertEqual(prepare(row("S2-3", "Onyx L.L.C.", "", "US"))["core"], "onyx")
+        self.assertIn("court", prepare(row("S2-4", "x", "2156 Hierarch Ct, Grove City, OH", "US"))["address"])
+        self.assertIn("connecticut", prepare(row("S2-5", "x", "1 Main St, Hartford, CT", "US"))["address"])
+        self.assertEqual(prepare(row("S3-6", "x", "Bombay, MH", "India"))["address"], "mumbai maharashtra")
+
+    def test_number_relations(self):
+        self.assertEqual(number_relations({"111"}, {"11"}), (1.0, 0.0, 0.0))    # dropped digit: typo
+        self.assertEqual(number_relations({"6428"}, {"6419"}), (0.0, 1.0, 0.0))  # neighbouring number
+        self.assertEqual(number_relations({"56"}, {"65"}), (0.0, 1.0, 1.0))      # swapped digits
+        self.assertEqual(number_relations({"12"}, {"12"}), (0.0, 0.0, 0.0))
 
 
 if __name__ == "__main__":

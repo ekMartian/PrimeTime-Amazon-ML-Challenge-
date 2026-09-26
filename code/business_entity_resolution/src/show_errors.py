@@ -39,7 +39,11 @@ def main():
     stats = Counter()
     for e in errors:
         rejected = e.get("missed_rejected", {})
-        stats["missed not retrieved"] += len(e.get("missed_not_retrieved", []))
+        not_retrieved = e.get("missed_not_retrieved", {})
+        stats["missed not retrieved"] += len(not_retrieved)
+        if isinstance(not_retrieved, dict):
+            for reason in not_retrieved.values():
+                stats[f"  not retrieved: {reason or '?'}"] += 1
         stats["missed rejected"] += len(rejected)
         stats["wrong matches"] += len(e["false_positives"])
         country = found.get(e["source1_entity_id"], {}).get("country", "?")
@@ -50,8 +54,15 @@ def main():
         print("=" * 110)
         line("ANCHOR", e["source1_entity_id"])
         rejected = e.get("missed_rejected", {})
+        why = e.get("missed_not_retrieved", {})
+        why = why if isinstance(why, dict) else {}
         for id_ in e["false_negatives"]:
-            line("MISSED", id_, f"[rejected p={rejected[id_]:.2f}]" if id_ in rejected else "[not retrieved]")
+            if id_ in rejected:
+                note = f"[rejected p={rejected[id_]:.2f}]"
+            else:
+                note = {"no shared key": "[NR: no key]", "shared keys too common": "[NR: too common]",
+                        "cut by candidate limit": "[NR: cut at cap]"}.get(why.get(id_), "[not retrieved]")
+            line("MISSED", id_, note)
         for id_ in e["false_positives"]:
             p = e.get("wrong_probability", {}).get(id_)
             line("WRONG", id_, f"[p={p:.2f}]" if p is not None else "")

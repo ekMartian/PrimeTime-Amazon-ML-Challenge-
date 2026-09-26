@@ -3,10 +3,15 @@ import unicodedata
 
 from .transliterate import transliterate
 
-LEGAL = set("inc incorporated corp corporation llc llp pllc plc ltd limited pvt private co company opc p the"
+LEGAL = set("inc incorporated corp corporation llc llp lp pc pllc plc ltd limited pvt private co company opc p the"
             " sarl sas sasu sa eurl snc sci"                      # French legal forms
             " praivet pra li limitad".split())                  # Hindi legal words after transliteration
 TITLES = {"mr", "mrs", "ms", "dr", "smt", "prof", "shrimati", "kumari"}
+# "Private Limited" as written in Indian scripts; their transliterations join LEGAL at import time.
+LEGAL_NATIVE = ["प्राइवेट लिमिटेड", "प्रा. लि.", "பிரைவேட் லிமிடெட்", "ప్రైవేట్ లిమిటెడ్", "ಪ್ರೈವೇಟ್ ಲಿಮಿಟೆಡ್",
+                "પ્રાઇવેટ લિમિટેડ", "প্রাইভেট লিমিটেড", "ପ୍ରାଇଭେଟ୍ ଲିମିଟେଡ୍", "ਪ੍ਰਾਈਵੇਟ ਲਿਮਿਟੇਡ", "ਲਿਮਟਿਡ",
+                "ਪ੍ਰਾ. ਲਿ.", "പ്രൈവറ്റ് ലിമിറ്റഡ്", "லிமிடெட்", "ಲಿಮಿಟೆಡ್", "லிமிடட்"]
+LEET = str.maketrans("013457", "oleast")   # digits standing in for letters: C1assic, IN5URE, F0rtune
 NAME_JUNK = {"com", "www", "http", "https", "id"}
 ADDRESS_NULL = {"null", "na", "none", "nil", "nan"}
 ADDRESS = {"rd": "road", "st": "street", "ave": "avenue", "blvd": "boulevard",
@@ -125,15 +130,19 @@ def skeleton(token):
         token = token.replace("0", "o")     # F0rtune -> fortune
     if not (token.isascii() and token.isalpha()):
         return token
-    for old, new in (("tion", "shon"), ("ngh", "nh"), ("tu", "chu"), ("ph", "f"), ("ck", "k"),
+    for old, new in (("tion", "shon"), ("tech", "tek"), ("ngh", "nh"), ("tu", "chu"), ("bh", "v"), ("ph", "f"), ("ck", "k"),
                      ("q", "k"), ("x", "ks"), ("z", "s"), ("nb", "mb"), ("np", "mp")):
         token = token.replace(old, new)
     chars = []
     for i, c in enumerate(token):
         nxt = token[i + 1] if i + 1 < len(token) else ""
         if c == "c":
-            c = "c" if nxt == "h" else "s" if nxt and nxt in "eiy" else "k"
-        elif c == "g" and i > 0 and nxt and nxt in "ei":
+            after = token[i + 2] if i + 2 < len(token) else ""
+            if nxt == "h":
+                c = "k" if after and after not in "aeiouy" else "c"   # technology ~ teknoloji
+            else:
+                c = "s" if nxt and nxt in "eiy" else "k"
+        elif c == "g" and i > 0 and nxt and nxt in "eiy":
             c = "j"                         # management ~ mainejament
         elif c == "j" and i > 0 and not nxt:
             c = "s"                         # final Hindi ज often renders an English -s/-z
@@ -144,8 +153,27 @@ def skeleton(token):
     return "".join(c for i, c in enumerate(kept) if i == 0 or c != kept[i - 1])
 
 
+def unleet(token):
+    if any(c.isdigit() for c in token) and any(c.isalpha() for c in token):
+        token = token.translate(LEET)
+    if token.startswith("ln") and len(token) > 3:
+        token = "in" + token[2:]            # lnfocom, lndo: a lowercase l typed for a capital I
+    return token
+
+
+COARSE = str.maketrans("bdgcq", "ptksk")
+
+
+def coarse(skel):
+    """Coarser sound code: voiced = voiceless (Tamil writes no difference), c = s.
+    Used for one extra key and feature, so the main skeleton stays precise."""
+    out = skel.translate(COARSE)
+    return "".join(c for i, c in enumerate(out) if i == 0 or c != out[i - 1])
+
+
 def name_tokens(raw):
     tokens = clean_tokens([VARIANTS.get(t, t) for t in normalize(raw).split()])
+    tokens = [unleet(t) for t in tokens]
     if len(tokens) == 1 and len(tokens[0]) >= 12 and tokens[0].endswith("com"):
         tokens = [tokens[0][:-3]]           # INTERNATIONALTITANPRODUCERCOM
     kept = [t for t in tokens if t not in TITLES and t not in NAME_JUNK and not t.isdigit()]
@@ -161,6 +189,7 @@ def prepare(row):
     address = address_tokens(row["business_address"], country)
     return {"entity_id": row["entity_id"], "country": country,
             "name": name, "core": core, "skel": " ".join(skeleton(t) for t in core.split()),
+            "coarse": " ".join(coarse(skeleton(t)) for t in core.split()),
             "address": " ".join(address)}
 
 
@@ -174,3 +203,4 @@ _IN = {**IN_STATES, **{v: v for v in IN_STATES.values()}, **IN_STATES_NATIVE}
 STATE_PHRASES = {"us": _phrases(_US), "india": _phrases(_IN)}
 CITY_PHRASES = _phrases(CITIES)
 STATE_NAMES = {name for table in STATE_PHRASES.values() for name in table.values()}
+LEGAL |= {t for phrase in LEGAL_NATIVE for t in normalize(phrase).split()}

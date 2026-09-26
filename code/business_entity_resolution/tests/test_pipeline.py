@@ -175,10 +175,12 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual(dumps[0], dumps[1])
 
     def test_number_relations(self):
-        self.assertEqual(number_relations({"111"}, {"11"}), (1.0, 0.0, 0.0))    # dropped digit: typo
-        self.assertEqual(number_relations({"6428"}, {"6419"}), (0.0, 1.0, 0.0))  # neighbouring number
-        self.assertEqual(number_relations({"56"}, {"65"}), (0.0, 1.0, 1.0))      # swapped digits
-        self.assertEqual(number_relations({"12"}, {"12"}), (0.0, 0.0, 0.0))
+        dropped, closeness, swapped, edits = number_relations({"111"}, {"11"})
+        self.assertEqual((dropped, swapped), (1.0, 0.0))                 # dropped digit: typo
+        self.assertAlmostEqual(number_relations({"3770"}, {"3769"})[1], 1 / 2)   # off by one
+        self.assertAlmostEqual(number_relations({"31"}, {"40"})[1], 1 / 10)      # neighbours
+        self.assertEqual(number_relations({"56"}, {"65"})[2], 1.0)                # swapped digits
+        self.assertEqual(number_relations({"12"}, {"12"}), (0.0, 0.0, 0.0, 1.0))  # equal: nothing differs
 
 
 if __name__ == "__main__":

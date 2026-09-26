@@ -16,7 +16,7 @@ def source_signature(paths):
              "mtime_ns": Path(p).stat().st_mtime_ns} for p in paths]
 
 
-SCHEMA = "3"
+SCHEMA = "4"
 
 
 def key_hash(key):
@@ -132,6 +132,11 @@ class CandidateIndex:
         for item in candidates:  # a repeated source ID must not appear twice in the output
             unique.setdefault(item["entity_id"], item)
         return list(unique.values())[:max_candidates]
+
+    def key_sizes(self, keys_, max_postings=MAX_POSTINGS):
+        """Posting counts (capped at max_postings + 1) for diagnostics."""
+        return {key: len(self.db.execute("SELECT rid FROM postings WHERE key=? LIMIT ?",
+                                         (key_hash(key), max_postings + 1)).fetchall()) for key in keys_}
 
     def close(self):
         self.db.close()

@@ -12,7 +12,8 @@ from .features import FEATURE_NAMES, candidate_features
 from .model import Scorer, select
 from .submission.build_submission import output_writers, write_row
 
-BATCH = 256   # anchors scored together: one model call per batch instead of per anchor
+BATCH = 256
+SCORE_FLOOR = 0.02   # scored pairs at or above this are saved to all_scores.tsv for re-decision   # anchors scored together: one model call per batch instead of per anchor
 
 
 def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
@@ -24,7 +25,8 @@ def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
     done = 0
     Path(output_dir).mkdir(parents=True, exist_ok=True)
     try:
-        with output_writers(output_dir) as writers, (Path(output_dir) / "claims.tsv").open("x") as claims:
+        with output_writers(output_dir) as writers, (Path(output_dir) / "claims.tsv").open("x") as claims, \
+                (Path(output_dir) / "scores.tsv").open("x") as saved:
             batch = []
 
             def flush():
@@ -35,6 +37,7 @@ def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
                     picked = select(scored, model["threshold"], model.get("threshold_extra"))
                     probs = dict(scored)
                     claims.writelines(f"{row['entity_id']}\t{t}\t{probs[t]!r}\n" for t in sorted(picked))
+                    saved.writelines(f"{row['entity_id']}\t{t}\t{p:.5f}\n" for t, p in scored if p >= SCORE_FLOOR)
                     write_row(writers, row["entity_id"], [t["entity_id"] for t in candidates],
                               [t["entity_id"] for t in candidates if t["entity_id"] in picked])
                 batch.clear()
@@ -147,6 +150,14 @@ def main():
             counts = pool.map(_shard_job, jobs)
     print(f"Predicted {sum(counts):,} anchors with {args.workers} worker(s); merging", flush=True)
     removed = merge(shard_dirs, args.output_dir, assignment=not args.no_assignment)
+    # Keep every scored pair (p >= SCORE_FLOOR) so decision rules can be re-applied later
+    # without re-running prediction (src.reassign).
+    with (args.output_dir / "all_scores.tsv").open("w") as out:
+        out.write("source1_entity_id\tcandidate_entity_id\tprobability\n")
+        for shard_dir in shard_dirs:
+            with (shard_dir / "scores.tsv").open() as part:
+                shutil.copyfileobj(part, out)
+    (args.output_dir / "model_used.json").write_text(args.model.read_text())
     if not args.no_assignment:
         print(f"Global assignment removed {removed:,} matches claimed with higher probability elsewhere", flush=True)
     shutil.rmtree(shard_root)

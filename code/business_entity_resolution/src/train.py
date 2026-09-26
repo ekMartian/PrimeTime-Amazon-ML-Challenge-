@@ -70,8 +70,9 @@ def main():
     parser.add_argument("--seed", type=int, default=SEED,
                         help="Which businesses are sampled and held out; change it for a fresh, unseen holdout")
     parser.add_argument("--folds", type=int, default=5, help="Out-of-fold models for threshold selection")
-    parser.add_argument("--exclude-features", default="",
-                        help="Ablation: comma-separated feature names or groups (components, names_min, context) to switch off")
+    parser.add_argument("--exclude-features", default="components",
+                        help="Comma-separated feature names or groups (components, names_min, context, evidence) "
+                             "to switch off. Default: components (no measured gain on real data). Pass '' for none.")
     parser.add_argument("--competition", type=int, choices=[0, 1], default=1,
                         help="Simulate test-time global assignment against rival S1 businesses (1 = on)")
     parser.add_argument("--workers", type=int, default=1,

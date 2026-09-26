@@ -1,4 +1,5 @@
 """Interpretable pair features; no source IDs or country vocabulary."""
+import math
 from difflib import SequenceMatcher
 from .blocking.blocking import numbers, overlap, retrieval_score
 
@@ -15,6 +16,7 @@ FEATURE_NAMES = ["name_exact", "core_exact", "name_jaccard", "name_sequence",
                  "house_match", "house_conflict", "house_closeness", "house_dropped_digit",
                  "house_suffix_conflict", "house_missing", "unit_match", "unit_conflict",
                  "postcode_match", "postcode_conflict", "street_jaccard", "locality_jaccard",
+                 "evidence_keys", "evidence_specificity", "found_by_address", "found_by_name",
                  "retrieval_score", "is_best_candidate", "gap_to_best"]
 
 
@@ -25,6 +27,7 @@ FEATURE_GROUPS = {
                    "postcode_match", "postcode_conflict", "street_jaccard", "locality_jaccard"],
     "names_min": ["name_min_exact", "name_min_jaccard"],
     "context": ["retrieval_score", "is_best_candidate", "gap_to_best"],
+    "evidence": ["evidence_keys", "evidence_specificity", "found_by_address", "found_by_name"],
 }
 
 
@@ -141,11 +144,20 @@ def pair_features(a, b):
             float(b["entity_id"].startswith("S3"))] + component_features(a, b)
 
 
+def evidence_features(target):
+    """How the candidate was found: number of keys, how specific the most specific one was
+    (1 = unique, 0 = shared by ~200 records), and whether address or name keys found it."""
+    keys_found, smallest, by_address, by_name = target.get("_ev", [0, 201, 0, 0])
+    return [min(keys_found, 20) / 20, 1 - math.log1p(smallest) / math.log1p(201),
+            float(by_address), float(by_name)]
+
+
 def candidate_features(row, candidates):
     """Pair features plus how this candidate compares with the anchor's other candidates.
 
     Returns [(target_id, features)] in candidate order; used identically in training and prediction."""
     scores = [retrieval_score(row, target) / 4 for target in candidates]
     best = max(scores, default=0.0)
-    return [(target["entity_id"], pair_features(row, target) + [score, float(score == best), best - score])
+    return [(target["entity_id"], pair_features(row, target) + evidence_features(target)
+             + [score, float(score == best), best - score])
             for target, score in zip(candidates, scores)]

@@ -1,7 +1,7 @@
 """Interpretable pair features; no source IDs or country vocabulary."""
+import math
 from difflib import SequenceMatcher
 from .blocking.blocking import numbers, overlap, retrieval_score
-from .blocking.normalize import STATE_NAMES
 
 FEATURE_NAMES = ["name_exact", "core_exact", "name_jaccard", "name_sequence",
                  "name_trigrams", "address_exact", "address_jaccard",
@@ -12,8 +12,23 @@ FEATURE_NAMES = ["name_exact", "core_exact", "name_jaccard", "name_sequence",
                  "nospace_match", "skeleton_trigrams", "coarse_jaccard", "acronym_match",
                  "state_match", "state_conflict", "anchor_address_empty", "candidate_address_empty",
                  "candidate_from_s3",
+                 "name_min_exact", "name_min_jaccard",
+                 "house_match", "house_conflict", "house_closeness", "house_dropped_digit",
+                 "house_suffix_conflict", "house_missing", "unit_match", "unit_conflict",
+                 "postcode_match", "postcode_conflict", "street_jaccard", "locality_jaccard",
+                 "evidence_keys", "evidence_specificity", "found_by_address", "found_by_name",
                  "retrieval_score", "is_best_candidate", "gap_to_best"]
-STATE_TOKENS = {w for name in STATE_NAMES for w in name.split()}
+
+
+# Named groups for ablation runs (train --exclude-features components,names_min).
+FEATURE_GROUPS = {
+    "components": ["house_match", "house_conflict", "house_closeness", "house_dropped_digit",
+                   "house_suffix_conflict", "house_missing", "unit_match", "unit_conflict",
+                   "postcode_match", "postcode_conflict", "street_jaccard", "locality_jaccard"],
+    "names_min": ["name_min_exact", "name_min_jaccard"],
+    "context": ["retrieval_score", "is_best_candidate", "gap_to_best"],
+    "evidence": ["evidence_keys", "evidence_specificity", "found_by_address", "found_by_name"],
+}
 
 
 def ratio(a, b):
@@ -63,8 +78,31 @@ def number_relations(na, nb):
     return dropped, closeness, swapped, min(edits, 1.0)
 
 
-def states(address):
-    return {t for t in address.split() if t in STATE_TOKENS}
+def set_jaccard(a, b):
+    a, b = set(a), set(b)
+    return len(a & b) / len(a | b) if a and b else 0.0
+
+
+def component_features(a, b):
+    """Agreement/conflict per parsed address component (house number, unit, postcode, street,
+    locality) plus the minimally normalized name, so a shared postcode cannot hide a
+    different house number and 31A vs 31B is a conflict."""
+    ha, hb = a["house"], b["house"]
+    ma, mb = a["house_main"], b["house_main"]
+    both = bool(ha and hb)
+    closeness = dropped = 0.0
+    if ma and mb and len(ma) <= 9 and len(mb) <= 9:
+        closeness = 1 / (1 + abs(int(ma) - int(mb)))
+        dropped = float(ma != mb and (dropped_digit(ma, mb) or dropped_digit(mb, ma)))
+    ua, ub = set(a["units"]), set(b["units"])
+    pa, pb = a["postcode"], b["postcode"]
+    return [float(bool(a["name_min"]) and a["name_min"] == b["name_min"]),
+            overlap(a["name_min"], b["name_min"]),
+            float(both and ha == hb), float(both and ha != hb), closeness, dropped,
+            float(both and ma == mb and ha != hb), float(not both),
+            float(bool(ua & ub)), float(bool(ua and ub) and not ua & ub),
+            float(bool(pa and pb) and pa == pb), float(bool(pa and pb) and pa != pb),
+            set_jaccard(a["street"], b["street"]), set_jaccard(a["locality"], b["locality"])]
 
 
 def acronym(core):
@@ -87,7 +125,7 @@ def pair_features(a, b):
         nospace = 0.5
     else:
         nospace = 0.0
-    sa, sb = states(a["address"]), states(b["address"])
+    sa, sb = a["state"], b["state"]
     return [float(bool(a["name"]) and a["name"] == b["name"]),
             float(bool(a["core"]) and a["core"] == b["core"]), name,
             ratio(a["core"], b["core"]), len(ta & tb) / len(ta | tb) if ta and tb else 0.0,
@@ -101,9 +139,17 @@ def pair_features(a, b):
             min(len(skel_b - skel_a), 3) / 3, min(len(skel_a - skel_b), 3) / 3,
             nospace, trigram_jaccard(a["skel"].replace(" ", ""), b["skel"].replace(" ", "")),
             overlap(a["coarse"], b["coarse"]), is_acronym,
-            float(bool(sa & sb)), float(bool(sa and sb) and not sa & sb),
+            float(bool(sa) and sa == sb), float(bool(sa and sb) and sa != sb),
             float(not a["address"]), float(not b["address"]),
-            float(b["entity_id"].startswith("S3"))]
+            float(b["entity_id"].startswith("S3"))] + component_features(a, b)
+
+
+def evidence_features(target):
+    """How the candidate was found: number of keys, how specific the most specific one was
+    (1 = unique, 0 = shared by ~200 records), and whether address or name keys found it."""
+    keys_found, smallest, by_address, by_name = target.get("_ev", [0, 201, 0, 0])
+    return [min(keys_found, 20) / 20, 1 - math.log1p(smallest) / math.log1p(201),
+            float(by_address), float(by_name)]
 
 
 def candidate_features(row, candidates):
@@ -112,5 +158,6 @@ def candidate_features(row, candidates):
     Returns [(target_id, features)] in candidate order; used identically in training and prediction."""
     scores = [retrieval_score(row, target) / 4 for target in candidates]
     best = max(scores, default=0.0)
-    return [(target["entity_id"], pair_features(row, target) + [score, float(score == best), best - score])
+    return [(target["entity_id"], pair_features(row, target) + evidence_features(target)
+             + [score, float(score == best), best - score])
             for target, score in zip(candidates, scores)]

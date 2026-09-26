@@ -143,3 +143,25 @@ single-worker run (row order differs, which the format allows).
 `validation_errors.json` lists up to 200 held-out errors. Each miss is split into
 `missed_not_retrieved` (blocking never proposed it) and `missed_rejected` (proposed, but scored
 below threshold, with its probability); `metrics.json` totals both under `missed_matches`.
+
+## Evaluation protocol, global assignment and experiments
+
+Training shuffles the sampled S1 businesses (seed `--seed`) and sets aside 20% as an **audit** set
+that no decision ever sees (its errors are not written out). The other 80% (**dev**) are split into
+`--folds` folds; each fold is scored by a model trained on the others, and the two thresholds are
+chosen on these out-of-fold predictions. The final model is trained on all dev pairs and scored
+once on the audit set. `metrics.json` reports `dev_oof_macro_f0.5` (used for tuning) and
+`audit_macro_f0.5` (the honest estimate).
+
+Every S2/S3 record belongs to at most one S1 business in the training labels. Prediction keeps a
+record claimed by several S1 businesses only for the most probable one (`--no-assignment` turns
+this off). Training measures the same step: `audit_macro_f0.5_assigned` also scores rival S1
+businesses from the whole S1 file that would claim the audit set's predicted records
+(`--competition 0` skips this).
+
+Addresses are parsed into house number, unit, postcode, street words, locality and state (codes
+only where a state belongs, e.g. "Miami FL 33101"), each compared by its own features.
+
+Experiments: `anchor_scores.json` holds per-business scores. Compare two runs on the same seed and
+sample with `python3 -m src.compare_runs OLD_RUN NEW_RUN` (paired bootstrap interval). Switch
+feature groups off with `--exclude-features components,names_min,context` for ablations.

@@ -62,17 +62,13 @@ def keys(row):
     # Name-free address keys: find matches whose name is in another script or entirely
     # different ("Veoriza" at the anchor's exact address).
     longest_numbers = sorted(numbers(row["address"]), key=lambda t: (-len(t), t))[:2]
-    padded = f" {row['address']} "
-    state = next((t for t in STATE_JOINED if f" {t} " in padded), None)
+    state = row["state"]
     for number in longest_numbers:
         for word in address_words(row["address"])[:2]:
             raw.add(("addr", number, word))
         if state and len(number) >= 2:
             raw.add(("num_state", number, state))   # R.S.No.6264 ... Gujarat, whatever the street words
     return sorted(json.dumps((row["country"],) + key, ensure_ascii=False) for key in raw)
-
-
-STATE_JOINED = sorted(STATE_NAMES, key=len, reverse=True)
 
 
 def overlap(a, b):

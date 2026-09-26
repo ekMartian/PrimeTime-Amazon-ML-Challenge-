@@ -135,7 +135,9 @@ print('dev out-of-fold F0.5: %.4f | thresholds: %s / %s' % (m['dev_oof_macro_f0.
 print('recall dev/audit: %.4f / %.4f | oracle dev/audit: %.4f / %.4f' % (m['dev_candidate_recall'], m['audit_candidate_recall'], m['dev_oracle_macro_f0.5'], m['audit_oracle_macro_f0.5']))
 print('audit by country:', {k: round(v, 4) for k, v in m['audit_by_country'].items()})
 print('assignment:', m['assignment'])
-print('dev misses:', m['dev_missed_matches'])"
+print('dev misses:', m['dev_missed_matches'])
+o = m.get('ownership')
+if o: print('OWNERSHIP RULE: audit %.4f -> %.4f (base with rivals -> tuned) | dev %.4f -> %.4f | params %s | +%d matches on audit' % (o['audit_base'], o['audit_ownership'], o['dev_base'], o['dev_tuned'], o['params'], o['matches_added_on_audit']))"
 [ -f "$RUN/metrics.json" ] && echo "Compare with an earlier run on the same seed/size: python3 -m src.compare_runs <old run folder> $RUN"
 [ "$MODE" = predict ] && echo "Submission files: $RUN/output/  (copy them to the repo's output/ folder)"
 echo "Free disk now: $(free_gb) GB"

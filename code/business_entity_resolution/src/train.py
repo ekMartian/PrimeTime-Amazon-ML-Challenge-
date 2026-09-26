@@ -12,7 +12,8 @@ from .blocking.normalize import prepare
 from .config import records, truth_rows, SEED, MAX_CANDIDATES, MAX_POSTINGS
 from .evaluate import macro_score
 from .features import FEATURE_GROUPS, FEATURE_NAMES, candidate_features
-from .competition import competing_claims
+from .competition import competing_claims, rival_probabilities
+from .ownership import DISABLED, decide, tune
 from .model import Scorer, assign, fit, fit_lgbm, lightgbm_available, mask, select
 
 
@@ -73,6 +74,8 @@ def main():
     parser.add_argument("--exclude-features", default="components",
                         help="Comma-separated feature names or groups (components, names_min, context, evidence) "
                              "to switch off. Default: components (no measured gain on real data). Pass '' for none.")
+    parser.add_argument("--ownership", type=int, choices=[0, 1], default=1,
+                        help="Tune and measure record-level ownership decisions (needs --competition 1)")
     parser.add_argument("--competition", type=int, choices=[0, 1], default=1,
                         help="Simulate test-time global assignment against rival S1 businesses (1 = on)")
     parser.add_argument("--workers", type=int, default=1,
@@ -203,6 +206,29 @@ def main():
                                           target_rows, audit_ids, args.workers)
         assigned = assign(audit_pred, audit_prob, claims)
 
+    # Record-level ownership: every record has at most one owner, so a plausible record whose most
+    # probable claimant is this business can be accepted below the per-business threshold.
+    # Rivals come from the whole S1 file; tuned on dev (out-of-fold), measured once on audit.
+    ownership = None
+    if args.competition and args.ownership and audit_rows:
+        plausible = {t for pairs in list(scored.values()) + list(audit_scored.values()) for t, p in pairs if p >= 0.1}
+        index = CandidateIndex(args.work_dir / "train.sqlite")
+        target_rows = index.rows_by_id(plausible)
+        index.close()
+        print(f"Ownership: scoring rival S1 businesses for {len(target_rows):,} plausible records", flush=True)
+        rival_best, n_rivals = rival_probabilities(train / "train_source1.tsv", args.work_dir / "train.sqlite",
+                                                   model, target_rows, set(truth), args.workers)
+        params, dev_own, dev_base = tune(dev_truth, scored, threshold, threshold_extra, rival_best)
+        audit_base_pred = decide(audit_scored, threshold, threshold_extra, DISABLED, rival_best=rival_best)
+        audit_own_pred = decide(audit_scored, threshold, threshold_extra, params, rival_best=rival_best)
+        ownership = {"params": params, "rival_s1_scored": n_rivals, "plausible_records": len(target_rows),
+                     "dev_base": dev_base, "dev_tuned": dev_own,
+                     "audit_base": macro_score(audit_truth, audit_base_pred),
+                     "audit_ownership": macro_score(audit_truth, audit_own_pred),
+                     "matches_added_on_audit": sum(len(audit_own_pred[i] - audit_base_pred[i]) for i in audit_truth)}
+        model["ownership"] = params
+        (args.work_dir / "model.json").write_text(json.dumps(model, indent=2) + "\n")
+
     def summary(truth_, pred_):
         return {"macro_f0.5": macro_score(truth_, pred_),
                 "by_country": {c: macro_score({i: truth_[i] for i in truth_ if country_of[i] == c}, pred_)
@@ -226,6 +252,7 @@ def main():
         "audit_by_country_assigned": audit_assigned["by_country"],
         "assignment": {"rival_s1_scored": rivals, "rival_claims": len(claims),
                        "matches_removed": sum(len(audit_pred[i] - assigned[i]) for i in audit_pred)},
+        "ownership": ownership,
         "dev_candidate_recall": recall(dev_truth), "audit_candidate_recall": recall(audit_truth),
         "dev_oracle_macro_f0.5": oracle(dev_truth), "audit_oracle_macro_f0.5": oracle(audit_truth),
         # Kept for tools that read the old names: these are the honest AUDIT values.
@@ -240,6 +267,9 @@ def main():
         "dev_oof": {i: entity_score(dev_truth[i], dev_pred[i]) for i in sorted(dev_truth)},
         "audit": {i: entity_score(audit_truth[i], audit_pred[i]) for i in sorted(audit_truth)},
         "audit_assigned": {i: entity_score(audit_truth[i], assigned[i]) for i in sorted(audit_truth)},
+        **({"audit_base_rivals": {i: entity_score(audit_truth[i], audit_base_pred[i]) for i in sorted(audit_truth)},
+            "audit_ownership": {i: entity_score(audit_truth[i], audit_own_pred[i]) for i in sorted(audit_truth)}}
+           if ownership else {}),
     }) + "\n")
 
     # Error analysis uses DEV (out-of-fold) errors only. For each miss: rejected (with its

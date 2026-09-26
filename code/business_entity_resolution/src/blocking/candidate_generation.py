@@ -164,6 +164,16 @@ class CandidateIndex:
             chosen.setdefault(c["entity_id"], c)
         return sorted(chosen.values(), key=combined)
 
+    def rows_by_id(self, ids):
+        """Prepared records for the given source IDs (one pass over the records table)."""
+        out = {}
+        for (payload,) in self.db.execute("SELECT payload FROM records"):
+            start = payload.find('"entity_id": "') + 14
+            entity = payload[start:payload.find('"', start)]
+            if entity in ids:
+                out[entity] = json.loads(payload)
+        return out
+
     def key_sizes(self, keys_, max_postings=MAX_POSTINGS):
         """Posting counts (capped at max_postings + 1) for diagnostics."""
         return {key: len(self.db.execute("SELECT rid FROM postings WHERE key=? LIMIT ?",

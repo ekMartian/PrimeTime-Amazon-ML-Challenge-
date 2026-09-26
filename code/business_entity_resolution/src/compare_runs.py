@@ -16,12 +16,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("old", type=Path)
     parser.add_argument("new", type=Path)
-    parser.add_argument("--set", default="audit", choices=["audit", "audit_assigned", "dev_oof"],
-                        help="audit = honest held-out set (default); dev_oof = out-of-fold dev set")
+    parser.add_argument("--set", default="audit",
+                        help="audit (honest held-out, default), audit_assigned, audit_base_rivals, audit_ownership, dev_oof")
+    parser.add_argument("--new-set", default=None,
+                        help="Set to read from NEW (default: same as --set). With OLD = NEW this compares two "
+                             "decision rules inside one run, e.g. --set audit_base_rivals --new-set audit_ownership")
     parser.add_argument("--resamples", type=int, default=5000)
     args = parser.parse_args()
     old = json.loads((args.old / "anchor_scores.json").read_text())[args.set]
-    new = json.loads((args.new / "anchor_scores.json").read_text())[args.set]
+    new = json.loads((args.new / "anchor_scores.json").read_text())[args.new_set or args.set]
     if set(old) != set(new):
         raise SystemExit(f"The runs scored different businesses ({len(set(old) ^ set(new))} differ): "
                          "use the same SEED, MEDIUM_ANCHORS and POOL for both.")
@@ -34,7 +37,7 @@ def main():
     low, high = boots[int(0.025 * args.resamples)], boots[int(0.975 * args.resamples) - 1]
     better = sum(d > 1e-12 for d in diffs)
     worse = sum(d < -1e-12 for d in diffs)
-    print(f"Set: {args.set} ({n:,} businesses)")
+    print(f"Set: {args.set} -> {args.new_set or args.set} ({n:,} businesses)")
     print(f"  old {args.old.name}: {sum(old.values()) / n:.4f}")
     print(f"  new {args.new.name}: {sum(new.values()) / n:.4f}")
     print(f"  difference: {mean:+.4f}   95% interval [{low:+.4f}, {high:+.4f}]")

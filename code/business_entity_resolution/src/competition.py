@@ -93,3 +93,64 @@ def competing_claims(s1_path, index_path, model, targets, exclude, workers, per_
     finally:
         index.close()
     return claims, len(chosen)
+
+
+_RIVAL = {}
+
+
+def _rival_init(model, index_path):
+    _RIVAL["scorer"], _RIVAL["index"], _RIVAL["model"] = Scorer(model), CandidateIndex(index_path), model
+
+
+def _rival_score(jobs):
+    scorer, index, model = _RIVAL["scorer"], _RIVAL["index"], _RIVAL["model"]
+    out = []
+    for rid, row, wanted in jobs:
+        pairs = candidate_features(row, index.candidates(row, model["max_candidates"], model["max_postings"]))
+        probs = dict(zip([t for t, _ in pairs], scorer.score([f for _, f in pairs])))
+        out.extend((rid, t, probs[t]) for t in wanted if t in probs)
+    return out
+
+
+def rival_probabilities(s1_path, index_path, model, targets, exclude, workers, per_target=3, min_score=1.0):
+    """For each record in `targets` ({id: prepared row}), the highest probability that any S1
+    business outside `exclude` gives it (same model, full candidate retrieval). Used to measure
+    record-level ownership decisions the way they work on the complete test set.
+    Only specific keys (<= max_postings records in the index) are used, as in blocking."""
+    by_hash = {}
+    index = CandidateIndex(index_path)
+    try:
+        for target, row in targets.items():
+            sizes = index.key_sizes(keys(row), model["max_postings"])
+            for k, n in sizes.items():
+                if n <= model["max_postings"]:
+                    by_hash.setdefault(key_hash(k), set()).add(target)
+    finally:
+        index.close()
+    rivals = {}
+    for row, hashes in _scan_all(s1_path, exclude, frozenset(by_hash), workers):
+        for target in set().union(*(by_hash[h] for h in hashes)):
+            score = retrieval_score(row, targets[target])
+            if score >= min_score:
+                rivals.setdefault(target, []).append((score, row["entity_id"], row))
+    chosen = {}
+    for target, found in rivals.items():
+        for _, rid, row in sorted(found, key=lambda item: (-item[0], item[1]))[:per_target]:
+            chosen.setdefault(rid, [row, set()])[1].add(target)
+    jobs = [(rid, row, wanted) for rid, (row, wanted) in sorted(chosen.items())]
+    chunks = [jobs[i:i + 200] for i in range(0, len(jobs), 200)]
+    best = {}
+    if workers > 1 and chunks:
+        with multiprocessing.get_context("spawn").Pool(workers, initializer=_rival_init,
+                                                        initargs=(model, index_path)) as pool:
+            results = pool.imap_unordered(_rival_score, chunks)
+            for result in results:
+                for _, t, p in result:
+                    best[t] = max(best.get(t, 0.0), p)
+    else:
+        _rival_init(model, index_path)
+        for chunk in chunks:
+            for _, t, p in _rival_score(chunk):
+                best[t] = max(best.get(t, 0.0), p)
+        _RIVAL["index"].close()
+    return best, len(jobs)

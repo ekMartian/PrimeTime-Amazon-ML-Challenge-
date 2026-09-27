@@ -1,9 +1,11 @@
 """Disk-backed inverted index. SQLite keeps full source data out of Python RAM."""
+import functools
 import hashlib
 import json
+import math
 import multiprocessing
 import sqlite3
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 
 from .blocking import ADDRESS_ROUTES, keys, retrieval_score, score_parts
@@ -16,7 +18,7 @@ def source_signature(paths):
              "mtime_ns": Path(p).stat().st_mtime_ns} for p in paths]
 
 
-SCHEMA = "6"
+SCHEMA = "7"
 
 
 def key_hash(key):
@@ -30,7 +32,8 @@ def _index_batch(rows):
     out = []
     for raw in rows:
         row = prepare(raw)
-        out.append((json.dumps(row, ensure_ascii=False), [key_hash(key) for key in keys(row)]))
+        out.append((json.dumps(row, ensure_ascii=False), [key_hash(key) for key in keys(row)],
+                    set(row["core"].split())))
     return out
 
 
@@ -70,6 +73,29 @@ class CandidateIndex:
     def __init__(self, path):
         self.db = sqlite3.connect(str(path))
         self.db.execute("PRAGMA cache_size=-65536")
+        self._df = None
+
+    def idf(self):
+        """Rarity of a name word among the indexed records, 0 (in every record) .. 1 (unique).
+        Looked up on demand with a bounded cache, so memory stays flat; words seen once are
+        not stored and count as unique."""
+        if self._df is None:
+            try:
+                total = int(dict(self.db.execute("SELECT key, value FROM metadata")).get("records", "1"))
+                self.db.execute("SELECT n FROM token_df LIMIT 1").fetchall()
+            except sqlite3.OperationalError:   # index from an older version: every word counts as rare
+                total = 1
+            scale = math.log(total + 1) or 1.0
+            db = self.db
+
+            @functools.lru_cache(maxsize=300000)
+            def idf(token):
+                if total <= 1:
+                    return 1.0
+                found = db.execute("SELECT n FROM token_df WHERE token=?", (token,)).fetchone()
+                return math.log((total + 1) / ((found[0] if found else 1) + 1)) / scale
+            self._df = idf
+        return self._df
 
     @classmethod
     def build(cls, path, paths, keep_ids=None, negative_limit=None, workers=1):
@@ -82,19 +108,24 @@ class CandidateIndex:
             CREATE TABLE records (rid INTEGER PRIMARY KEY, payload TEXT NOT NULL);
             CREATE TABLE postings (key INTEGER NOT NULL, rid INTEGER NOT NULL);
             CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE token_df (token TEXT PRIMARY KEY, n INTEGER NOT NULL);
         """)
         n = 0
+        df = Counter()
         try:
             batches = _raw_batches(paths, keep_ids, negative_limit)
             for prepared in _prepared_batches(batches, workers):
-                for payload, hashes in prepared:
+                for payload, hashes, tokens in prepared:
                     n += 1
+                    df.update(tokens)
                     obj.db.execute("INSERT INTO records VALUES (?, ?)", (n, payload))
                     obj.db.executemany("INSERT INTO postings VALUES (?, ?)", ((h, n) for h in hashes))
                     if n % 25000 == 0:
                         obj.db.commit()
                         print(f"Indexed {n:,} target records", flush=True)
             obj.db.execute("CREATE INDEX postings_key ON postings(key, rid)")
+            obj.db.executemany("INSERT INTO token_df VALUES (?, ?)", ((t, c) for t, c in df.items() if c >= 2))
+            obj.db.execute("INSERT INTO metadata VALUES ('records', ?)", (str(n),))
             obj.db.execute("INSERT INTO metadata VALUES ('complete', '1')")
             obj.db.execute("INSERT INTO metadata VALUES ('schema', ?)", (SCHEMA,))
             obj.db.execute("INSERT INTO metadata VALUES ('sources', ?)",

@@ -38,7 +38,7 @@ def featurize(job):
     index_path, anchors, max_candidates, max_postings = job
     index = CandidateIndex(index_path)
     try:
-        return [(row["entity_id"], candidate_features(row, index.candidates(row, max_candidates, max_postings)))
+        return [(row["entity_id"], candidate_features(row, index.candidates(row, max_candidates, max_postings), index.idf()))
                 for row in anchors]
     finally:
         index.close()

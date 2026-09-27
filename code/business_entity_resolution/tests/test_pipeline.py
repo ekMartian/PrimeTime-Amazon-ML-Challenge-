@@ -208,5 +208,26 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(both, {"A": set(), "B": {"X"}})      # a record stays with its best claimant
 
 
+    def test_rarity_features_and_script_fixes(self):
+        from src.features import rarity_features
+        common = {"blue": 0.2, "exports": 0.2, "center": 0.1}
+        idf = lambda t: common.get(t, 0.9)
+        make = lambda name: prepare(row("S1-1", name, "", "India"))
+        other = rarity_features(make("Blue Technology"), make("Blue Food"), idf)
+        noise = rarity_features(make("Kiran Marine"), make("Kiran Marine Center"), idf)
+        typo = rarity_features(make("Shiv Construction"), make("Shiv Consrtsction"), idf)
+        self.assertGreater(other[1], 0.8)                     # rare word missing from the other name
+        self.assertLess(noise[2], 0.2)                        # extra common word only
+        self.assertEqual(typo[1:3], [0.0, 0.0])               # near-spelling counts as the same word
+        self.assertGreater(noise[0], other[0])
+        skel = lambda name: make(name)["skel"]
+        self.assertEqual(skel("First Infotech"), skel("ஃபர்ஸ்ட் இன்ஃபோடெக்"))
+        self.assertEqual(skel("Perfect Consulting"), skel("ପର୍ଫେକ୍ଟ୍ କନସଲଟିଂ"))
+        self.assertEqual(skel("Lotus Infra"), skel("லோட்டஸ் இன்ஃப்ரா"))
+        self.assertEqual(skel("Green Investments"), skel("ഗ്രീൻ ഇൻവെസ്റ്റ്മെന്റ്സ്"))
+        self.assertEqual(make("Value 8est")["core"], "value best")
+        self.assertEqual(make("BABA DI6ITAL MEDIA")["core"], "baba digital media")
+
+
 if __name__ == "__main__":
     unittest.main()

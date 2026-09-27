@@ -16,7 +16,7 @@ SEED="${SEED:-2026}"
 COMPETITION="${COMPETITION:-1}"     # 1 = also measure global assignment against rival S1 (training only)
 CANDIDATES="${CANDIDATES:-60}"      # candidates kept per business (more = better recall, slower)
 STAGE2="${STAGE2:-1}"               # 1 = train/measure the stage-2 context re-scorer (needs COMPETITION=1)
-OUTPUT_FROM="${OUTPUT_FROM:-stage1}" # submit: which prediction goes to output/: stage1 | stage2 | stage2_global | stage2_norival | stage2_norival_global
+OUTPUT_FROM="${OUTPUT_FROM:-stage1}" # submit: which prediction goes to output/: stage1 | stage2 | stage2_global | stage2_norival | stage2_norival_global | auto (stage 2 only if its audit beats stage 1 by 0.002)
 EXCLUDE="${EXCLUDE-components}"     # feature groups to switch off (default: components; EXCLUDE= for none)                # which businesses are sampled/held out; change for a fresh holdout
 CORES=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 DEFAULT_WORKERS=$(( CORES > 3 ? CORES - 2 : 1 )); [ "$DEFAULT_WORKERS" -gt 8 ] && DEFAULT_WORKERS=8
@@ -50,6 +50,15 @@ if [ "$MODE" = submit ]; then
   REPO="$REPO" DATA="$DATA" bash "$SELF" predict "$M" || die "Prediction failed; the trained model is kept at $M"
   P="$(ls -td "$ROOT"/predict-*/ | head -1)"
   mkdir -p "$REPO/output"
+  if [ "$OUTPUT_FROM" = auto ]; then   # a stage-2 version only if its full-pool audit clearly beats stage 1
+    OUTPUT_FROM=$(python3 -c "
+import json; m = json.load(open('${M%model.json}metrics.json'))
+best, name = m['audit_macro_f0.5_assigned'] + 0.002, 'stage1'
+for v, s in (m.get('stage2') or {}).items():
+    if s['audit'] > best: best, name = s['audit'], v
+print(name)")
+    echo "OUTPUT_FROM=auto chose: $OUTPUT_FROM"
+  fi
   SRC="$P/output"; [ "$OUTPUT_FROM" = stage1 ] || SRC="$P/output/$OUTPUT_FROM"
   [ -f "$SRC/matching_results.tsv" ] || die "No $OUTPUT_FROM prediction at $SRC (was stage 2 trained?). Stage-1 files: $P/output"
   cp "$SRC/matching_results.tsv" "$SRC/candidate_pairs.tsv" "$REPO/output/"

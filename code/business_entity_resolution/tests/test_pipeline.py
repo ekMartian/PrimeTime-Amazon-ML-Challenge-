@@ -183,5 +183,30 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(number_relations({"12"}, {"12"}), (0.0, 0.0, 0.0, 1.0))  # equal: nothing differs
 
 
+    def test_stage2_rivals_twins_and_country_thresholds(self):
+        from src import stage2
+        claims = stage2.Claims()
+        for anchor, p in [("A", 0.9), ("B", 0.7), ("C", 0.8)]:
+            claims.add(anchor, "T", p)
+        self.assertEqual(claims.rival("A", "T"), 0.8)   # best claimant other than A
+        self.assertEqual(claims.rival("C", "T"), 0.9)
+        self.assertEqual(claims.rival("A", "unclaimed"), 0.0)
+        rows = {t: prepare(row(t, "Sai Traders", "12 Market Road", "India")) for t in ("S2-1", "S3-1")}
+        rows["S3-9"] = prepare(row("S3-9", "Other Name", "99 Lake View", "India"))
+        base = {t: [0.0] * len(FEATURE_NAMES) for t in rows}
+        local = {t: f for t, _, f in stage2.local_features([("S2-1", 0.95), ("S3-1", 0.4), ("S3-9", 0.3),
+                                                            ("S2-7", 0.01)], rows, base, 60)}
+        self.assertNotIn("S2-7", local)                   # below the floor
+        twin = stage2.LOCAL.index("twin_similarity") + len(stage2.BASE)
+        self.assertEqual(local["S3-1"][twin], 1.0)        # identical to the confident S2 record
+        self.assertEqual(local["S3-9"][twin], 0.0)
+        thresholds = {"threshold": 0.5, "threshold_extra": 0.5, "by_country": {"india": [0.9, 0.9]}}
+        scored = {"A": [("X", 0.7)], "B": [("Y", 0.7)]}
+        picked = stage2.decide(scored, {"A": "india", "B": "france"}, thresholds)
+        self.assertEqual(picked, {"A": set(), "B": {"Y"}})   # unseen country uses global thresholds
+        both = stage2.decide({"A": [("X", 0.7)], "B": [("X", 0.8)]}, {}, thresholds)
+        self.assertEqual(both, {"A": set(), "B": {"X"}})      # a record stays with its best claimant
+
+
 if __name__ == "__main__":
     unittest.main()

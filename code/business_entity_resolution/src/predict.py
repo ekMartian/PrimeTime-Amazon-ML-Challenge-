@@ -10,10 +10,11 @@ from .blocking.normalize import prepare
 from .config import records
 from .features import FEATURE_NAMES, candidate_features
 from .model import Scorer, select
+from . import stage2
 from .submission.build_submission import output_writers, write_row
 
-BATCH = 256
-SCORE_FLOOR = 0.02   # scored pairs at or above this are saved to all_scores.tsv for re-decision   # anchors scored together: one model call per batch instead of per anchor
+BATCH = 256          # anchors scored together: one model call per batch instead of per anchor
+SCORE_FLOOR = 0.02   # scored pairs at or above this are saved to all_scores.tsv for re-decision
 
 
 def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
@@ -24,6 +25,7 @@ def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
     index = CandidateIndex(index_path)
     done = 0
     Path(output_dir).mkdir(parents=True, exist_ok=True)
+    s2_out = (Path(output_dir) / "stage2.tsv").open("x") if "stage2" in model else None
     try:
         with output_writers(output_dir) as writers, (Path(output_dir) / "claims.tsv").open("x") as claims, \
                 (Path(output_dir) / "scores.tsv").open("x") as saved:
@@ -38,6 +40,13 @@ def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
                     probs = dict(scored)
                     claims.writelines(f"{row['entity_id']}\t{t}\t{probs[t]!r}\n" for t in sorted(picked))
                     saved.writelines(f"{row['entity_id']}\t{t}\t{p:.5f}\n" for t, p in scored if p >= SCORE_FLOOR)
+                    if s2_out:
+                        # Stage-2 inputs that need only this business; rival features come at merge.
+                        rows = {t["entity_id"]: t for t in candidates}
+                        local = stage2.local_features([(t, float(f"{p:.5f}")) for t, p in scored], rows,
+                                                      dict(pairs), len(candidates))
+                        s2_out.writelines(f"{row['entity_id']}\t{row['country']}\t{t}\t{p:.5f}\t"
+                                          + ",".join(f"{x:.5g}" for x in f) + "\n" for t, p, f in local)
                     write_row(writers, row["entity_id"], [t["entity_id"] for t in candidates],
                               [t["entity_id"] for t in candidates if t["entity_id"] in picked])
                 batch.clear()
@@ -47,7 +56,7 @@ def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
                     continue
                 row = prepare(raw)
                 candidates = index.candidates(row, model["max_candidates"], model["max_postings"])
-                batch.append((row, candidates, candidate_features(row, candidates)))
+                batch.append((row, candidates, candidate_features(row, candidates, index.idf())))
                 done += 1
                 if len(batch) >= BATCH:
                     flush()
@@ -57,6 +66,8 @@ def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
             flush()
     finally:
         index.close()
+        if s2_out:
+            s2_out.close()
     return done
 
 
@@ -107,6 +118,71 @@ def merge(shard_dirs, output_dir, assignment=True):
     return removed
 
 
+def stage2_merge(shard_dirs, output_dir, model, threads):
+    """Stage-2 decisions for every test business, for each stage-2 variant in the model: add
+    the rival features (best other S1 claimant of each record, from all saved scores), re-score,
+    select with the business's country thresholds, keep each record for its most probable
+    claimant, and write complete TSVs to output_dir/<variant>/ and output_dir/<variant>_global/
+    (global thresholds everywhere). Training reports the audit score of each."""
+    claims = stage2.Claims()
+    for shard_dir in shard_dirs:
+        with (shard_dir / "scores.tsv").open() as f:
+            for line in f:
+                anchor, target, p = line.rstrip("\n").split("\t")
+                claims.add(anchor, target, float(p))
+    stage1 = 0
+    with (output_dir / "matching_results.tsv").open() as f:
+        next(f)
+        for line in f:
+            stage1 += len([t for t in line.rstrip("\n").partition("\t")[2].split(",") if t])
+    counts = {"stage1": stage1}
+    for variant in stage2.VARIANTS:
+        if variant not in model:
+            continue
+        s2 = model[variant]
+        scorer = stage2.Scorer(s2["model"], s2.get("drop", ()))
+        country_of, scored = {}, {}
+
+        def rescore(group):
+            q = scorer.score([stage2.full_features(a, t, p, f, claims) for a, t, p, f in group], threads)
+            for (a, t, _, _), value in zip(group, q):
+                scored.setdefault(a, []).append((t, value))
+
+        for shard_dir in shard_dirs:
+            group, last = [], None
+            with (shard_dir / "stage2.tsv").open() as f:
+                for line in f:
+                    anchor, country, target, p, feats = line.rstrip("\n").split("\t")
+                    if anchor != last and len(group) >= 50000:
+                        rescore(group)
+                        group = []
+                    last = anchor
+                    country_of[anchor] = country
+                    group.append((anchor, target, float(p), [float(x) for x in feats.split(",")]))
+            if group:
+                rescore(group)
+        for name, thresholds in ((variant, s2), (variant + "_global", {**s2, "by_country": {}})):
+            chosen = stage2.decide(scored, country_of, thresholds)
+            out_dir = output_dir / name
+            out_dir.mkdir(exist_ok=False)
+            matches = 0
+            partial = out_dir / "matching_results.tsv.partial"
+            with (output_dir / "candidate_pairs.tsv").open() as cands, partial.open("x") as out:
+                next(cands)
+                out.write("source1_entity_id\tmatched_entity_ids\n")
+                for line in cands:
+                    anchor, _, ids = line.rstrip("\n").partition("\t")
+                    kept = chosen.get(anchor, set())
+                    if not kept <= set(filter(None, ids.split(","))):
+                        raise ValueError(f"{anchor}: a stage-2 match is not among its candidates")
+                    matches += len(kept)
+                    out.write(f"{anchor}\t{','.join(sorted(kept))}\n")
+            partial.rename(out_dir / "matching_results.tsv")
+            shutil.copy2(output_dir / "candidate_pairs.tsv", out_dir / "candidate_pairs.tsv")
+            counts[name] = matches
+    return counts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", required=True, type=Path)
@@ -118,6 +194,7 @@ def main():
                         help="Parallel processes sharing the read-only index (CPU cores to use)")
     parser.add_argument("--no-assignment", action="store_true",
                         help="Keep matches claimed by several S1 businesses (disable global assignment)")
+    parser.add_argument("--keep-shards", action="store_true", help="Keep per-worker files (debugging)")
     parser.add_argument("--allow-smoke-model", action="store_true",
                         help="Explicitly allow a model trained using a reduced target pool")
     args = parser.parse_args()
@@ -158,9 +235,14 @@ def main():
             with (shard_dir / "scores.tsv").open() as part:
                 shutil.copyfileobj(part, out)
     (args.output_dir / "model_used.json").write_text(args.model.read_text())
+    if "stage2" in model:
+        counts = stage2_merge(shard_dirs, args.output_dir, model, args.workers)
+        print("Stage 2 versions written next to the stage-1 files; matches per version: "
+              + ", ".join(f"{k} {v:,}" for k, v in counts.items()), flush=True)
     if not args.no_assignment:
         print(f"Global assignment removed {removed:,} matches claimed with higher probability elsewhere", flush=True)
-    shutil.rmtree(shard_root)
+    if not args.keep_shards:
+        shutil.rmtree(shard_root)
 
 
 if __name__ == "__main__":

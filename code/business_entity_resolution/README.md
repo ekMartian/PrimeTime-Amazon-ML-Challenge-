@@ -165,3 +165,23 @@ only where a state belongs, e.g. "Miami FL 33101"), each compared by its own fea
 Experiments: `anchor_scores.json` holds per-business scores. Compare two runs on the same seed and
 sample with `python3 -m src.compare_runs OLD_RUN NEW_RUN` (paired bootstrap interval). Switch
 feature groups off with `--exclude-features components,names_min,context` for ablations.
+
+## Stage 2: context re-scorer (`src/stage2.py`)
+
+After the pair model, a second small LightGBM re-scores every pair with stage-1 probability
+>= 0.02 using context the pair model cannot see: the pair's rank and gap within its business, how
+many strong candidates the business has, **twins** (similarity to the business's other confident
+records, e.g. the S3 copy of a matching S2 record), and **rivals** (the best probability any other
+S1 business gives the same record). It starts from the stage-1 log-odds and only learns
+regularised corrections, with monotone constraints (a stronger rival never raises a score).
+
+It is trained on out-of-fold stage-1 probabilities, its thresholds are cross-fitted on dev (per
+country only where that clearly helps; unseen countries use global thresholds) and it is scored
+once on audit. Two variants are trained: `stage2` and `stage2_norival` (without rival features).
+`metrics.json -> stage2` and the `STAGE2`/`STAGE2_NORIVAL` summary lines report each; paired
+comparison: `python3 -m src.compare_runs RUN RUN --set audit_assigned --new-set audit_stage2`.
+
+Prediction writes the stage-1 files as before, plus complete, validated versions in
+`output/stage2/`, `output/stage2_global/`, `output/stage2_norival/`, `output/stage2_norival_global/`.
+`safe_run.sh` settings: `STAGE2=0` disables it; `CANDIDATES=100` keeps more candidates per business;
+`OUTPUT_FROM=stage2` (etc.) chooses which version `submit` copies into `output/`.

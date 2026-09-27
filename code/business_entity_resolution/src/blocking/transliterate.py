@@ -51,6 +51,10 @@ def transliterate(text):
     if not has_indic(text):
         return text
     text = text.replace("\u0d31\u0d4d\u0d31", "\u0d1f\u0d4d\u0d1f")   # Malayalam റ്റ is "tt"
+    text = text.replace("\u0d7b\u0d4d\u0d31", "\u0d28\u0d4d\u0d1f")   # Malayalam ൻ്റ is "nt"
+    text = text.replace("\u0d28\u0d4d\u0d31", "\u0d28\u0d4d\u0d1f")   # ... also written ന്റ
+    text = text.replace("\u0b83\u0baa", "\u092b\u093c")   # Tamil ஃப is "f" (ஃபார்ச்சூன் = fortune)
+    text = text.replace("\u0b83\u0b9c", "\u091c\u093c").replace("\u0b83", "")   # ஃஜ = z; other ஃ silent
     chars = [_to_devanagari(c) for c in text]
     origin = [ord(c) for c in text]
     out = []

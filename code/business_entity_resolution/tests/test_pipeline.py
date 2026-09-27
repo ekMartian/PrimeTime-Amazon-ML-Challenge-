@@ -183,5 +183,51 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(number_relations({"12"}, {"12"}), (0.0, 0.0, 0.0, 1.0))  # equal: nothing differs
 
 
+    def test_stage2_rivals_twins_and_country_thresholds(self):
+        from src import stage2
+        claims = stage2.Claims()
+        for anchor, p in [("A", 0.9), ("B", 0.7), ("C", 0.8)]:
+            claims.add(anchor, "T", p)
+        self.assertEqual(claims.rival("A", "T"), 0.8)   # best claimant other than A
+        self.assertEqual(claims.rival("C", "T"), 0.9)
+        self.assertEqual(claims.rival("A", "unclaimed"), 0.0)
+        rows = {t: prepare(row(t, "Sai Traders", "12 Market Road", "India")) for t in ("S2-1", "S3-1")}
+        rows["S3-9"] = prepare(row("S3-9", "Other Name", "99 Lake View", "India"))
+        base = {t: [0.0] * len(FEATURE_NAMES) for t in rows}
+        local = {t: f for t, _, f in stage2.local_features([("S2-1", 0.95), ("S3-1", 0.4), ("S3-9", 0.3),
+                                                            ("S2-7", 0.01)], rows, base, 60)}
+        self.assertNotIn("S2-7", local)                   # below the floor
+        twin = stage2.LOCAL.index("twin_similarity") + len(stage2.BASE)
+        self.assertEqual(local["S3-1"][twin], 1.0)        # identical to the confident S2 record
+        self.assertEqual(local["S3-9"][twin], 0.0)
+        thresholds = {"threshold": 0.5, "threshold_extra": 0.5, "by_country": {"india": [0.9, 0.9]}}
+        scored = {"A": [("X", 0.7)], "B": [("Y", 0.7)]}
+        picked = stage2.decide(scored, {"A": "india", "B": "france"}, thresholds)
+        self.assertEqual(picked, {"A": set(), "B": {"Y"}})   # unseen country uses global thresholds
+        both = stage2.decide({"A": [("X", 0.7)], "B": [("X", 0.8)]}, {}, thresholds)
+        self.assertEqual(both, {"A": set(), "B": {"X"}})      # a record stays with its best claimant
+
+
+    def test_rarity_features_and_script_fixes(self):
+        from src.features import rarity_features
+        common = {"blue": 0.2, "exports": 0.2, "center": 0.1}
+        idf = lambda t: common.get(t, 0.9)
+        make = lambda name: prepare(row("S1-1", name, "", "India"))
+        other = rarity_features(make("Blue Technology"), make("Blue Food"), idf)
+        noise = rarity_features(make("Kiran Marine"), make("Kiran Marine Center"), idf)
+        typo = rarity_features(make("Shiv Construction"), make("Shiv Consrtsction"), idf)
+        self.assertGreater(other[1], 0.8)                     # rare word missing from the other name
+        self.assertLess(noise[2], 0.2)                        # extra common word only
+        self.assertEqual(typo[1:3], [0.0, 0.0])               # near-spelling counts as the same word
+        self.assertGreater(noise[0], other[0])
+        skel = lambda name: make(name)["skel"]
+        self.assertEqual(skel("First Infotech"), skel("ஃபர்ஸ்ட் இன்ஃபோடெக்"))
+        self.assertEqual(skel("Perfect Consulting"), skel("ପର୍ଫେକ୍ଟ୍ କନସଲଟିଂ"))
+        self.assertEqual(skel("Lotus Infra"), skel("லோட்டஸ் இன்ஃப்ரா"))
+        self.assertEqual(skel("Green Investments"), skel("ഗ്രീൻ ഇൻവെസ്റ്റ്മെന്റ്സ്"))
+        self.assertEqual(make("Value 8est")["core"], "value best")
+        self.assertEqual(make("BABA DI6ITAL MEDIA")["core"], "baba digital media")
+
+
 if __name__ == "__main__":
     unittest.main()

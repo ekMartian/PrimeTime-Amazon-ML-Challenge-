@@ -3,6 +3,8 @@ import argparse
 import json
 from collections import Counter
 import multiprocessing
+import os
+import pickle
 import random
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from .features import FEATURE_GROUPS, FEATURE_NAMES, candidate_features
 from .competition import competing_claims, rival_probabilities
 from .ownership import DISABLED, decide, tune
 from .model import Scorer, assign, fit, fit_lgbm, lightgbm_available, mask, select
+from . import stage2
 
 
 def sample_anchors(path, count, seed=SEED):
@@ -35,7 +38,7 @@ def featurize(job):
     index_path, anchors, max_candidates, max_postings = job
     index = CandidateIndex(index_path)
     try:
-        return [(row["entity_id"], candidate_features(row, index.candidates(row, max_candidates, max_postings)))
+        return [(row["entity_id"], candidate_features(row, index.candidates(row, max_candidates, max_postings), index.idf()))
                 for row in anchors]
     finally:
         index.close()
@@ -78,6 +81,8 @@ def main():
                         help="Tune and measure record-level ownership decisions (needs --competition 1)")
     parser.add_argument("--competition", type=int, choices=[0, 1], default=1,
                         help="Simulate test-time global assignment against rival S1 businesses (1 = on)")
+    parser.add_argument("--stage2", type=int, choices=[0, 1], default=1,
+                        help="Train and measure the stage-2 context re-scorer (needs LightGBM and --competition 1)")
     parser.add_argument("--workers", type=int, default=1,
                         help="CPU cores for index building and featurization (results are identical)")
     parser.add_argument("--model", choices=["auto", "lgbm", "logistic"], default="auto",
@@ -210,14 +215,22 @@ def main():
     # probable claimant is this business can be accepted below the per-business threshold.
     # Rivals come from the whole S1 file; tuned on dev (out-of-fold), measured once on audit.
     ownership = None
-    if args.competition and args.ownership and audit_rows:
-        plausible = {t for pairs in list(scored.values()) + list(audit_scored.values()) for t, p in pairs if p >= 0.1}
+    use_stage2 = bool(args.stage2 and args.competition and audit_rows and args.model == "lgbm")
+    if args.stage2 and not use_stage2:
+        print("Stage 2 skipped: it needs --model lgbm and --competition 1", flush=True)
+    rival_best, all_rows = {}, {}
+    if (args.competition and args.ownership or use_stage2) and audit_rows:
+        every = list(scored.values()) + list(audit_scored.values())
+        plausible = {t for pairs in every for t, p in pairs if p >= 0.1}
+        wanted_rows = plausible | ({t for pairs in every for t, p in pairs if p >= stage2.FLOOR} if use_stage2 else set())
         index = CandidateIndex(args.work_dir / "train.sqlite")
-        target_rows = index.rows_by_id(plausible)
+        all_rows = index.rows_by_id(wanted_rows)
         index.close()
-        print(f"Ownership: scoring rival S1 businesses for {len(target_rows):,} plausible records", flush=True)
+        target_rows = {t: all_rows[t] for t in plausible if t in all_rows}
+        print(f"Rivals: scoring rival S1 businesses for {len(target_rows):,} plausible records", flush=True)
         rival_best, n_rivals = rival_probabilities(train / "train_source1.tsv", args.work_dir / "train.sqlite",
                                                    model, target_rows, set(truth), args.workers)
+    if args.competition and args.ownership and audit_rows:
         params, dev_own, dev_base = tune(dev_truth, scored, threshold, threshold_extra, rival_best)
         audit_base_pred = decide(audit_scored, threshold, threshold_extra, DISABLED, rival_best=rival_best)
         audit_own_pred = decide(audit_scored, threshold, threshold_extra, params, rival_best=rival_best)
@@ -228,6 +241,28 @@ def main():
                      "matches_added_on_audit": sum(len(audit_own_pred[i] - audit_base_pred[i]) for i in audit_truth)}
         model["ownership"] = params
         (args.work_dir / "model.json").write_text(json.dumps(model, indent=2) + "\n")
+
+    # Stage 2: re-score plausible pairs with business-level, twin and rival context (src/stage2.py).
+    stage2_metrics, stage2_scores = None, {}
+    if use_stage2:
+        print("Stage 2: training the context re-scorer on out-of-fold probabilities", flush=True)
+        country_of_all = {row["entity_id"]: row["country"] for row in anchors}
+        base = {a: {t: f for t, f in pairs_of[a]} for a in truth}
+        if os.environ.get("STAGE2_DUMP"):   # debugging: save the inputs to iterate on stage 2 offline
+            with open(os.environ["STAGE2_DUMP"], "wb") as dump:
+                pickle.dump((dev_truth, audit_truth, fold_of, country_of_all, {**scored, **audit_scored},
+                             all_rows, base, {a: len(pairs_of[a]) for a in truth}, rival_best), dump)
+        try:
+            s2_model, stage2_metrics, stage2_scores = stage2.train_and_measure(
+                dev_truth, audit_truth, fold_of, country_of_all, {**scored, **audit_scored}, all_rows, base,
+                {a: len(pairs_of[a]) for a in truth}, rival_best, args.workers)
+        except ValueError as error:   # e.g. a tiny sample with no matching pair in some fold
+            print(f"Stage 2 skipped: {error}", flush=True)
+        else:
+            model.update(s2_model)   # "stage2" and "stage2_norival"
+            (args.work_dir / "model.json").write_text(json.dumps(model, indent=2) + "\n")
+            for variant, m in stage2_metrics.items():
+                print(f"{variant}: dev {m['dev_oof']:.4f} | audit {m['audit']:.4f}", flush=True)
 
     def summary(truth_, pred_):
         return {"macro_f0.5": macro_score(truth_, pred_),
@@ -253,6 +288,7 @@ def main():
         "assignment": {"rival_s1_scored": rivals, "rival_claims": len(claims),
                        "matches_removed": sum(len(audit_pred[i] - assigned[i]) for i in audit_pred)},
         "ownership": ownership,
+        "stage2": stage2_metrics,
         "dev_candidate_recall": recall(dev_truth), "audit_candidate_recall": recall(audit_truth),
         "dev_oracle_macro_f0.5": oracle(dev_truth), "audit_oracle_macro_f0.5": oracle(audit_truth),
         # Kept for tools that read the old names: these are the honest AUDIT values.
@@ -270,6 +306,7 @@ def main():
         **({"audit_base_rivals": {i: entity_score(audit_truth[i], audit_base_pred[i]) for i in sorted(audit_truth)},
             "audit_ownership": {i: entity_score(audit_truth[i], audit_own_pred[i]) for i in sorted(audit_truth)}}
            if ownership else {}),
+        **stage2_scores,
     }) + "\n")
 
     # Error analysis uses DEV (out-of-fold) errors only. For each miss: rejected (with its

@@ -10,6 +10,37 @@ models, or external data are required. Supply the original challenge dataset wit
 `train/train_source{1,2,3}.tsv`, `train/train_ground_truth.tsv`, and
 `test/test_source{1,2,3}.tsv` under your data directory.
 
+## Reproduce the final submission (end to end)
+
+Data layout: a dataset folder containing `train/train_source{1,2,3}.tsv`, `train/train_ground_truth.tsv`
+and `test/test_source{1,2,3}.tsv`. From this folder (`code/business_entity_resolution/`):
+
+```
+pip install -r requirements.txt
+python3 -m unittest tests.test_pipeline          # 13 tests
+DATA=/path/to/dataset WORKERS=10 MAX_RAM_GB=15 CANDIDATES=80 OUTPUT_FROM=auto bash safe_run.sh submit
+```
+
+`submit` runs, in order: full training (normalization and index of all training S2/S3 records, 20,000
+sampled training businesses, stage-1 LightGBM with 5-fold out-of-fold thresholds, rival scoring, stage-2
+context re-scorer, audit evaluation), then prediction for every test S1 business (test index, candidate
+generation = blocking, scoring, global assignment, stage-2 versions), the official validator on every
+version, and finally copies the chosen version's `matching_results.tsv` and `candidate_pairs.tsv` to the
+repository's `output/` folder. `candidate_pairs.tsv` is exactly the candidate list each business's
+models scored. With `OUTPUT_FROM=auto` the stage-2 version is used when its audit score beats stage 1 by
+at least 0.002 (in our final run: stage 1 0.9607, stage 2 0.9666, stage 2 chosen). Runtime on a 12-core
+laptop: about 5 hours; about 45 GB of free disk is needed for the temporary indexes.
+
+The same steps without the wrapper:
+
+```
+python3 -m src.train --data-dir DATA --work-dir runs/full --max-anchors 20000 --max-candidates 80 \
+    --model lgbm --workers 10 --competition 1 --stage2 1
+python3 -m src.predict --data-dir DATA --model runs/full/model.json --index runs/test.sqlite \
+    --output-dir runs/predict --workers 10
+# final files: runs/predict/stage2/matching_results.tsv and runs/predict/stage2/candidate_pairs.tsv
+```
+
 ## 1. Verify the implementation
 
 ```bash

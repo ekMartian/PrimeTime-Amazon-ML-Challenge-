@@ -1,4 +1,4 @@
-# Python 3.12; the pipeline itself uses only the standard library.
-# Optional, recommended: the LightGBM classifier (MIT license). Without it, training falls
-# back to the built-in logistic regression (use --model logistic to choose it explicitly).
-lightgbm>=4.0
+# Environment used for the final submission (Python 3.12, macOS / Linux).
+# The pipeline code itself uses only the standard library; LightGBM (MIT licence) is the classifier.
+lightgbm==4.7.0
+numpy>=1.24,<3

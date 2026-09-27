@@ -1,137 +1,153 @@
-# ML Challenge 2026: Business Entity Resolution Solution Template
+# ML Challenge 2026: Business Entity Resolution Solution
 
 **Team Name:** PrimeTime
-**Team Members:** [Fill in team members before submission]
-**Submission Date:** [Fill in actual submission date]
-**Status:** Implemented baseline; full-data training and test submission pending.
+**Team Members:** Arnav Kulshreshtha, Ashwath Chandramouli, Rohan Agrawal
+**Submission Date:** 27 September 2026
 
 ---
 
 ## 1. Executive Summary
-We use disk-backed lexical blocking followed by a logistic pair classifier trained
-from scratch on the provided labels. An entity-grouped validation split selects a
-threshold using singleton-aware macro F0.5. The implementation produces both the
-actual scored candidate set and the final predicted matches.
+For every Source 1 (S1) business we retrieve candidate S2/S3 records from a disk-backed
+inverted index of normalized, transliterated names and parsed addresses, score each pair with
+a LightGBM classifier on 42 hand-built similarity features, and then re-score plausible pairs
+with a second-stage LightGBM that sees context the pair model cannot: the pair's rank within
+its business, twin records, and the best competing S1 claimant of the record. Each S2/S3
+record is kept for at most one S1 business (global assignment). Everything is trained from
+scratch on the provided labels; no pretrained model or external data is used.
 
 ---
 
 ## 2. Methodology
 
 ### 2.1 Problem Analysis
-The supplied files contain 2,206,821 training reference records, 10,320,219 training
-target records, 1,732,544 test reference records, and 9,969,589 test target records.
-The statement describes legal-suffix, spelling, address, and transliteration noise;
-spot inspection also shows names in Indian scripts. These observations are not a
-complete EDA. The country vocabulary must remain open because France is test-only.
+The data has 2,206,821 training S1 records, 10,320,219 training S2/S3 records, 1,732,544 test
+S1 records and 9,969,589 test S2/S3 records. Error review on held-out businesses showed the main
+difficulties: names written in Indian scripts (Devanagari, Tamil, Telugu, Kannada, Malayalam,
+Bengali, Gujarati, Oriya), digit-for-letter typos (Whiteh0use, 8lack, DI6ITAL), injected noise
+words (Center, Services, Pvt), reordered names, abbreviated or reformatted addresses, and
+lookalike businesses at the same address (Blue Technology vs Blue Food). In the training
+labels every S2/S3 record belongs to at most one S1 business (about 74% belong to one).
+France appears only in the test set, so no feature or threshold depends on country identity
+for unseen countries.
 
 ### 2.2 Solution Strategy
-Normalize fields, retrieve candidates from country-aware lexical keys, rank and cap
-the union, compute pair features, and classify each candidate independently. Leave
-the result empty when no candidate clears the tuned threshold. No external business
-lookup, geocoding, pretrained model, or data augmentation is used.
+Normalize → block (retrieve candidates) → pair classifier (stage 1) → context re-scorer
+(stage 2) → per-business selection with two thresholds → global assignment.
 
-**Approach Type:** Blocking + classifier.
-**Core Contribution:** Reproducible baseline with disk-backed retrieval and exact
-candidate-output accounting. No claim of a novel model architecture.
+**Approach Type:** Blocking + gradient-boosted classifier + stacked context re-scorer.
+**Core Contribution:** Transliteration-aware normalization and blocking, name-word rarity
+features, and a second stage that uses cross-business (rival) and within-business (rank,
+twin) context, all measured with a leak-free dev/audit protocol.
 
 ---
 
 ## 3. Candidate Generation (Blocking)
-Each S2/S3 record is stored in SQLite with a bounded set of lexical postings.
-Candidate queries union all eligible key hits, suppress keys with more than 200
-postings, then keep up to 60 records ranked by twice name-token Jaccard plus
-address-token Jaccard. The final capped list is exactly the set scored by the model.
+Normalization: Unicode NFKC; rule-based phonetic transliteration of nine Indian scripts
+(Devanagari table, other scripts via the shared Unicode layout, with fixes for Tamil ஃ → f,
+Malayalam ന്റ → nt, spoken final vowels in southern scripts); casefolding and accent removal;
+legal forms removed in English, French and ten transliterated Indian forms ("Private
+Limited"); digit-for-letter repair; consonant skeleton and a coarser sound code so spelling
+and transliteration variants agree (krishna/krisna, consulting/kanasalatin); addresses parsed
+into state, postcode, house number, units, street and locality.
 
-- **Blocking keys used:** Normalized country combined with sorted full core name,
-  sorted consonant-skeleton name (spelling variants such as Krishna/Krisna agree),
-  up to six longest name tokens, four-character token prefixes/suffixes,
-  name-prefix/address-number combinations (up to three numeric address tokens), and
-  pairs of the four longest skeleton name tokens (selective even when single common
-  words exceed the posting cap). Keys are stored as 64-bit hashes to keep the index
-  small. Name-free address keys (longest address numbers × longest distinctive address
-  words) retrieve matches whose names differ or are in another script, and a no-space
-  name key matches website-style names ("UROLOGYREGIONALGROUP.COM").
-  Normalization transliterates Indian scripts (Devanagari table; Bengali, Gurmukhi,
-  Gujarati, Oriya, Tamil, Telugu, Kannada and Malayalam via their parallel Unicode layout)
-  into Latin, strips accents on Latin letters, "M/s", titles, web suffixes and legal forms
-  (including French and transliterated Hindi ones), unifies Shree/Shri/Sri, joins initials
-  (M.G. → mg), strips leading zeros from numbers, and maps state codes/native-script state
-  names, renamed cities and country spellings to one form.
-- **Candidate pairs generated:** Full test total not measured yet.
-- **Recall monitoring:** Held-out candidate recall and oracle macro F0.5 are reported.
-  Recall is not guaranteed. Common-key suppression, candidate caps, inconsistent
-  country labels, empty names, and transliteration can all cause misses.
+- **Blocking keys used:** full name, skeleton and coarse name, name without spaces
+  (website-style names), name tokens, prefixes/suffixes, token pairs, name word × address
+  number, address numbers × address words, number × state, and compound keys (name skeleton ×
+  house number / locality / state). Keys are 64-bit hashes in SQLite; keys shared by more than
+  200 records are skipped.
+- **Candidate limit:** 80 per business, ranked by 2 × name overlap + address overlap, with
+  one sixth of the slots reserved for the best name-only and one sixth for the best
+  address-only candidates, so neither kind of evidence crowds out the other.
+- **Candidate recall (held-out, medium setting):** 0.981; the best F0.5 achievable from these
+  candidates (oracle) is 0.994.
 
 ---
 
 ## 4. Matching Model
 
-**Features used:**
-- Name features: exact raw-normalized/core-normalized agreement, token Jaccard,
-  SequenceMatcher ratio, and character-trigram Jaccard.
-- Address features: exact normalized agreement, token Jaccard, SequenceMatcher
-  ratio, numeric-token overlap, and numeric conflict.
-- Other: missing-name/address indicators, name/address overlap interaction, and
-  consonant-skeleton name Jaccard.
-- Numbers: dropped-digit relation (typo), near-miss relation (neighbouring business),
-  swapped digits; names: extra-word counts in each direction, no-space equality/containment,
-  skeleton trigram similarity; state match/conflict; candidate source (S2/S3).
-- Candidate-context: retrieval score, whether the candidate has the anchor's best
-  retrieval score, and its gap to that best score.
+**Stage 1 features (42 used):**
+- Name: exact / core-exact match, token Jaccard, sequence ratio, character trigrams,
+  skeleton and coarse-code similarity, no-space equality/containment, acronym match,
+  extra words in each direction, minimally normalized name match.
+- Name-word rarity: overlap weighted by how rare each word is in the index, and the rarest
+  word of each name with no near-spelling in the other (separates "Blue Technology" /
+  "Blue Food" from harmless extra words such as "Center").
+- Address and numbers: exact match, token Jaccard, sequence ratio, number overlap/conflict,
+  dropped digit, closeness, swapped digits, digit edits, state match/conflict, empty-address
+  flags.
+- Retrieval evidence and context: number and specificity of shared keys, found by name /
+  address, retrieval score, best-candidate flag and gap to the best.
 
-**Model type:** LightGBM gradient-boosted trees (MIT; 400 trees, 63 leaves, learning rate 0.05,
-fixed settings) over 27 features; fallback logistic regression, 27 features plus bias, implemented in Python's
-standard library; deterministic shuffled SGD with L2 regularization of weights.
-New code and generated weights use MIT; no pretrained model is used.
-**Threshold selection method:** Sample S1 entities using seeded reservoir sampling;
-split anchors 80/20; train on retrieved labeled pairs from the 80%; maximize exact
-macro F0.5 on the 20% over two thresholds: one for the anchor's most likely candidate
-and one for additional matches (0.05 grid, refined in 0.01 steps). Ties favor higher
-thresholds. Refit on all sampled anchors for export. A second untouched holdout is
-still needed for an unbiased final estimate; refitting may change calibration.
+**Stage 1 model:** LightGBM (MIT licence), 400 trees, 63 leaves, learning rate 0.05, fixed
+settings.
+
+**Stage 2 (context re-scorer):** a second LightGBM (200 trees, 15 leaves, strong L2) over 33
+features for every pair with stage-1 probability ≥ 0.02: the stage-1 probability, rank, gap to
+the top candidate, best competing candidate, counts of strong candidates, similarity to the
+business's other confident records (twins), the best probability any other S1 business gives
+the same record and the margin over it, plus 17 stage-1 features. It starts from the stage-1
+log-odds and only learns corrections, with monotone constraints (a stronger rival never raises
+a score). It is trained on out-of-fold stage-1 probabilities only.
+
+**Selection and assignment:** per business, the most likely candidate is kept if it reaches
+threshold t, and any other candidate if it reaches threshold e; then each record stays only
+with its most probable claimant.
+
+**Threshold selection / evaluation protocol:** 20,000 training businesses are sampled; 20%
+form an audit set never used for any decision. The other 80% get 5-fold out-of-fold
+probabilities, on which both thresholds (and stage 2's thresholds, by cross-fitting) are
+chosen to maximise macro F0.5. The final models are trained on all dev businesses and scored
+once on the audit set. Rival S1 businesses for the audit set are scored from the whole
+training S1 file, as at test time.
+
+**Licensing:** all code and weights are new and MIT-licensed; LightGBM is MIT. No pretrained
+model, external lookup, geocoding or data augmentation is used.
 
 ---
 
 ## 5. Results & Error Analysis
 
-- **Full-target-pool validation F0.5:** Not measured yet.
-- **Functionality check only (2026-09-25):** 200 randomly sampled training anchors;
-  their 693 true targets plus 4,000 distractors; 160 training and 40 validation
-  anchors; 15 training epochs; seed 2026. Threshold 0.35, holdout macro F0.5
-  0.942141, candidate recall 0.883562, and candidate-oracle macro F0.5 0.942141.
-  This deliberately reduced, label-informed target universe is much easier than
-  the actual task. These numbers are not competition-quality validation results.
-- **False positives/negatives:** The training command writes up to 100 error cases
-  to `validation_errors.json`. Full-pool error patterns have not been established.
-- **Implementation verification:** Five tests passed, including an end-to-end CLI
-  fixture with France only in test and official validation with target-ID checking.
+Held-out audit macro F0.5, medium setting (10,000 businesses, 1.5M-record pool, seed 7):
+
+| Version | Audit F0.5 | India | US |
+|---|---|---|---|
+| Earlier version (first leaderboard submission) | 0.9743 | 0.964 | 0.981 |
+| + transliteration, rarity and typo fixes | 0.9780 | 0.972 | 0.982 |
+| + stage 2 context re-scorer (final) | 0.9839 | 0.979 | 0.987 |
+
+- **Full-pool audit (final run: 20,000 businesses against all 10.3M training records,
+  80 candidates):** stage 1 0.9607, stage 2 without rival features 0.9637, **stage 2 (submitted)
+  0.9666**. The full pool is harder than the reduced validation pool, so these are lower
+  than the medium numbers above; the stage-2 gain (+0.006) holds at full scale.
+- **Test prediction:** 1,732,544 S1 businesses; 1,625,629 with at least one match; 5,536,666
+  matches in total; 95,459 matches removed by global assignment; official validator passed.
+- **Remaining errors:** true matches found but scored just below threshold (the largest
+  group), matches never retrieved because every shared key is too common or the candidate
+  limit cut them, and lookalike businesses at the same address. The full test pool is harder
+  than the reduced validation pool, and France is unseen in training.
 
 ---
 
 ## 6. Conclusion
-The baseline provides a complete development path from records to both required TSV
-formats. Small-scale tests establish that the pipeline runs and honors the output
-contract; they do not establish leaderboard quality or full-scale throughput.
-Next work is full-pool blocking evaluation, classifier improvement, country-transfer
-validation, independent holdout evaluation, and final test generation.
+A transliteration-aware blocking stage, a pair classifier with rarity-weighted name features,
+and a stacked context re-scorer that uses rank, twin and rival information gave the largest
+measured gains, each validated on an untouched audit set. Next steps would be a learned
+character-level similarity model for borderline pairs, better handling of very common names,
+and validation on an unseen-country subset.
 
 ---
 
 ## Appendix
 
 ### A. Code Artefacts
-All pipeline source is under `code/business_entity_resolution/src/`. From the
-pipeline directory run `python3 -m src.train`, then `python3 -m src.predict`, then
-`python3 -m src.submission.validate_submission`. The pipeline README contains exact
-arguments, smoke/full-run distinctions, resource considerations, and packaging
-instructions. Tested with Python 3.12.0; no third-party dependencies. The generated
-model stores feature order, weights, threshold, and retrieval settings as JSON.
+Source: `code/business_entity_resolution/src/` (normalization and blocking in `blocking/`,
+features, stage-1 model, `stage2.py`, `train.py`, `predict.py`). One command reproduces the
+submission from the pipeline directory: `bash safe_run.sh submit` (full training, prediction,
+official validation, output copied to `output/`); see the pipeline README for settings
+(`CANDIDATES=80 OUTPUT_FROM=auto` were used). Requirements: Python 3.10+, `lightgbm`,
+`numpy`.
 
 ### B. Additional Results
-No public/private leaderboard result or full test outputs have been generated by
-this implementation yet. Replace the pending items with measured full-run results
-before submitting this document.
-
----
-
-**Note:** Teams can modify sections according to their approach while maintaining clarity and technical depth.
+Per-business audit scores are saved in `anchor_scores.json`; `python3 -m src.compare_runs`
+gives paired bootstrap intervals between runs, and `python3 -m src.show_errors` lists held-out
+errors with names and addresses.

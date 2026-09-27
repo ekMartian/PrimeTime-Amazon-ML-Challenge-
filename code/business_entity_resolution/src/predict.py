@@ -56,7 +56,7 @@ def predict_shard(model_path, index_path, source1, output_dir, shard, shards):
                     continue
                 row = prepare(raw)
                 candidates = index.candidates(row, model["max_candidates"], model["max_postings"])
-                batch.append((row, candidates, candidate_features(row, candidates)))
+                batch.append((row, candidates, candidate_features(row, candidates, index.idf())))
                 done += 1
                 if len(batch) >= BATCH:
                     flush()

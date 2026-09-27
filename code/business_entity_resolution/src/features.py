@@ -2,6 +2,7 @@
 import math
 from difflib import SequenceMatcher
 from .blocking.blocking import numbers, overlap, retrieval_score
+from .blocking.normalize import skeleton
 
 FEATURE_NAMES = ["name_exact", "core_exact", "name_jaccard", "name_sequence",
                  "name_trigrams", "address_exact", "address_jaccard",
@@ -17,7 +18,9 @@ FEATURE_NAMES = ["name_exact", "core_exact", "name_jaccard", "name_sequence",
                  "house_suffix_conflict", "house_missing", "unit_match", "unit_conflict",
                  "postcode_match", "postcode_conflict", "street_jaccard", "locality_jaccard",
                  "evidence_keys", "evidence_specificity", "found_by_address", "found_by_name",
-                 "retrieval_score", "is_best_candidate", "gap_to_best"]
+                 "retrieval_score", "is_best_candidate", "gap_to_best",
+                 "name_rarity_overlap", "anchor_unmatched_rarity", "candidate_unmatched_rarity",
+                 "anchor_name_rarity"]
 
 
 # Named groups for ablation runs (train --exclude-features components,names_min).
@@ -28,6 +31,8 @@ FEATURE_GROUPS = {
     "names_min": ["name_min_exact", "name_min_jaccard"],
     "context": ["retrieval_score", "is_best_candidate", "gap_to_best"],
     "evidence": ["evidence_keys", "evidence_specificity", "found_by_address", "found_by_name"],
+    "rarity": ["name_rarity_overlap", "anchor_unmatched_rarity", "candidate_unmatched_rarity",
+               "anchor_name_rarity"],
 }
 
 
@@ -152,12 +157,46 @@ def evidence_features(target):
             float(by_address), float(by_name)]
 
 
-def candidate_features(row, candidates):
+def _same_word(a, b):
+    if a == b:
+        return True
+    if len(a) >= 4 and len(b) >= 4:
+        sa, sb = skeleton(a), skeleton(b)
+        return sa == sb or ratio(a, b) >= 0.8
+    return False
+
+
+def rarity_features(a, b, idf):
+    """Name overlap weighted by how rare each word is (idf: word -> 0 common .. 1 unique), and
+    the rarest word of each name with no near-spelling in the other. A shared common word
+    ("Blue", "Exports") plus a different rare word ("Technology"/"Food", a different surname)
+    signals a different business; an extra common word ("Center", "Services") does not."""
+    ta, tb = a["core"].split(), b["core"].split()
+    if not ta or not tb:
+        return [0.0, 0.0, 0.0, max((idf(t) for t in ta), default=0.0)]
+    matched_a = [any(_same_word(x, y) for y in tb) for x in ta]
+    matched_b = [any(_same_word(y, x) for x in ta) for y in tb]
+    wa, wb = [idf(t) for t in ta], [idf(t) for t in tb]
+    shared = sum(w for w, m in zip(wa, matched_a) if m) + sum(w for w, m in zip(wb, matched_b) if m)
+    total = sum(wa) + sum(wb)
+    return [shared / total if total else 0.0,
+            max((w for w, m in zip(wa, matched_a) if not m), default=0.0),
+            max((w for w, m in zip(wb, matched_b) if not m), default=0.0),
+            max(wa)]
+
+
+def _all_rare(token):
+    return 1.0
+
+
+def candidate_features(row, candidates, idf=None):
     """Pair features plus how this candidate compares with the anchor's other candidates.
+    idf: word rarity from the index (CandidateIndex.idf()); every word counts as rare without it.
 
     Returns [(target_id, features)] in candidate order; used identically in training and prediction."""
+    idf = idf or _all_rare
     scores = [retrieval_score(row, target) / 4 for target in candidates]
     best = max(scores, default=0.0)
     return [(target["entity_id"], pair_features(row, target) + evidence_features(target)
-             + [score, float(score == best), best - score])
+             + [score, float(score == best), best - score] + rarity_features(row, target, idf))
             for target, score in zip(candidates, scores)]

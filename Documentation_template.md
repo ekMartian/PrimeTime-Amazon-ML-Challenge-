@@ -115,7 +115,12 @@ Held-out audit macro F0.5, medium setting (10,000 businesses, 1.5M-record pool, 
 | + transliteration, rarity and typo fixes | 0.9780 | 0.972 | 0.982 |
 | + stage 2 context re-scorer (final) | 0.9839 | 0.979 | 0.987 |
 
-- **Full-pool audit (final run):** [fill in from the final run's "Full-pool audit" line]
+- **Full-pool audit (final run: 20,000 businesses against all 10.3M training records,
+  80 candidates):** stage 1 0.9607, stage 2 without rival features 0.9637, **stage 2 (submitted)
+  0.9666**. The full pool is harder than the reduced validation pool, so these are lower
+  than the medium numbers above; the stage-2 gain (+0.006) holds at full scale.
+- **Test prediction:** 1,732,544 S1 businesses; 1,625,629 with at least one match; 5,536,666
+  matches in total; 95,459 matches removed by global assignment; official validator passed.
 - **Leaderboard:** first submission (earlier version) 0.94; final: [fill in].
 - **Remaining errors:** true matches found but scored just below threshold (the largest
   group), matches never retrieved because every shared key is too common or the candidate

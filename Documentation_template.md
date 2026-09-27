@@ -1,7 +1,7 @@
 # ML Challenge 2026: Business Entity Resolution Solution
 
 **Team Name:** PrimeTime
-**Team Members:** Arnav Kulshreshtha, Ashwath Chandramouli, [third member]
+**Team Members:** Arnav Kulshreshtha, Ashwath Chandramouli, Rohan Agrawal
 **Submission Date:** 27 September 2026
 
 ---
@@ -121,7 +121,6 @@ Held-out audit macro F0.5, medium setting (10,000 businesses, 1.5M-record pool, 
   than the medium numbers above; the stage-2 gain (+0.006) holds at full scale.
 - **Test prediction:** 1,732,544 S1 businesses; 1,625,629 with at least one match; 5,536,666
   matches in total; 95,459 matches removed by global assignment; official validator passed.
-- **Leaderboard:** first submission (earlier version) 0.94; final: [fill in].
 - **Remaining errors:** true matches found but scored just below threshold (the largest
   group), matches never retrieved because every shared key is too common or the candidate
   limit cut them, and lookalike businesses at the same address. The full test pool is harder

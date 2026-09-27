@@ -12,7 +12,7 @@ TITLES = {"mr", "mrs", "ms", "dr", "smt", "prof", "shrimati", "kumari"}
 LEGAL_NATIVE = ["प्राइवेट लिमिटेड", "प्रा. लि.", "பிரைவேட் லிமிடெட்", "ప్రైవేట్ లిమిటెడ్", "ಪ್ರೈವೇಟ್ ಲಿಮಿಟೆಡ್",
                 "પ્રાઇવેટ લિમિટેડ", "প্রাইভেট লিমিটেড", "ପ୍ରାଇଭେଟ୍ ଲିମିଟେଡ୍", "ਪ੍ਰਾਈਵੇਟ ਲਿਮਿਟੇਡ", "ਲਿਮਟਿਡ",
                 "ਪ੍ਰਾ. ਲਿ.", "പ്രൈവറ്റ് ലിമിറ്റഡ്", "லிமிடெட்", "ಲಿಮಿಟೆಡ್", "லிமிடட்"]
-LEET = str.maketrans("013457", "oleast")   # digits standing in for letters: C1assic, IN5URE, F0rtune
+LEET = str.maketrans("01345786", "oleastbg")   # digits standing in for letters: C1assic, IN5URE, F0rtune
 NAME_JUNK = {"com", "www", "http", "https", "id"}
 ADDRESS_NULL = {"null", "na", "none", "nil", "nan"}
 ADDRESS = {"rd": "road", "st": "street", "ave": "avenue", "blvd": "boulevard",
@@ -204,6 +204,9 @@ def canonical_places(tokens, table):
     return out, found
 
 
+TU = re.compile(r"tu(?=[rna])")
+
+
 def skeleton(token):
     """Consonant skeleton of a Latin token, so spelling and transliteration variants agree
     (krishna/krisna, laxmi/lakshmi, construction/kanstrakshan, agarwal/agraval).
@@ -212,7 +215,11 @@ def skeleton(token):
         token = token.replace("0", "o")     # F0rtune -> fortune
     if not (token.isascii() and token.isalpha()):
         return token
-    for old, new in (("tion", "shon"), ("tech", "tek"), ("ngh", "nh"), ("tu", "chu"), ("bh", "v"), ("ph", "f"), ("ck", "k"),
+    if token.endswith("ng") and len(token) > 4:
+        token = token[:-1]                  # consulting ~ kanasalatin (Indian scripts end in -n)
+    token = token.replace("chch", "ch")     # doubled consonant in transliteration (ச்ச)
+    token = TU.sub("chu", token)            # nature, fortune, actual ~ nechar, forchun (not lotus)
+    for old, new in (("tion", "shon"), ("tech", "tek"), ("ngh", "nh"), ("bh", "v"), ("ph", "f"), ("ck", "k"),
                      ("q", "k"), ("x", "ks"), ("z", "s"), ("nb", "mb"), ("np", "mp")):
         token = token.replace(old, new)
     chars = []

@@ -85,7 +85,7 @@ def competing_claims(s1_path, index_path, model, targets, exclude, workers, per_
     claims = []
     try:
         for rid, (row, wanted) in sorted(chosen.items()):
-            pairs = candidate_features(row, index.candidates(row, model["max_candidates"], model["max_postings"]))
+            pairs = candidate_features(row, index.candidates(row, model["max_candidates"], model["max_postings"]), index.idf())
             scored = list(zip([t for t, _ in pairs], scorer.score([f for _, f in pairs])))
             picked = select(scored, model["threshold"], model.get("threshold_extra"))
             probs = dict(scored)
@@ -106,7 +106,7 @@ def _rival_score(jobs):
     scorer, index, model = _RIVAL["scorer"], _RIVAL["index"], _RIVAL["model"]
     out = []
     for rid, row, wanted in jobs:
-        pairs = candidate_features(row, index.candidates(row, model["max_candidates"], model["max_postings"]))
+        pairs = candidate_features(row, index.candidates(row, model["max_candidates"], model["max_postings"]), index.idf())
         probs = dict(zip([t for t, _ in pairs], scorer.score([f for _, f in pairs])))
         out.extend((rid, t, probs[t]) for t in wanted if t in probs)
     return out

@@ -1,3 +1,0 @@
-# Launcher only. Do not put these packages in the training source requirements.
-# Uses the v2 SKLearn API deliberately; v3 has a different public API.
-sagemaker==2.257.6

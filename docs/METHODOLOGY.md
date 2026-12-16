@@ -1,7 +1,7 @@
 # ML Challenge 2026: Business Entity Resolution Solution
 
 **Team Name:** PrimeTime
-**Team Members:** Arnav Kulshreshtha, Ashwath, Rohan
+**Team Members:** Arnav Kulshreshtha, Ashwath Chandramouli, Rohan Agrawal
 **Submission Date:** 27 September 2026
 
 ---

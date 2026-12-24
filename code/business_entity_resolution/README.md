@@ -1,4 +1,4 @@
-# Reproduce the PrimeTime baseline
+# PrimeTime pipeline: run and reproduce
 
 For managed cloud training, see the complete [SageMaker setup and run guide](cloud/README.md).
 It includes AWS authentication, IAM policies, S3 upload, small/full-target runs,
@@ -133,16 +133,15 @@ format, not accuracy.
 
 Upload only `matching_results.tsv` to the leaderboard. The final ZIP must contain
 `output/` with both TSVs, this pipeline under `code/business_entity_resolution/`,
-and the completed root `Documentation_template.md`. Include the chosen model,
+and the methodology document (`docs/METHODOLOGY.md` at the repository root). Include the chosen model,
 metrics, and exact experiment settings for auditability; exclude disposable SQLite
-indexes, caches, and supplied raw data. Fill team members and actual full-run results
-before packaging. No final submission ZIP has been created yet.
+indexes, caches, and supplied raw data.
 
 ## Source layout
 
 - `src/config.py`: streaming input and defaults.
 - `src/blocking/`: normalization, blocking keys, disk-backed candidate index.
-- `src/features.py`, `src/model.py`: pair features and logistic regression.
+- `src/features.py`, `src/model.py`: pair features and the classifiers (LightGBM by default, logistic regression as a dependency-free fallback).
 - `src/train.py`: sampling, grouped holdout, threshold selection, model serialization.
 - `src/predict.py`: streaming test inference.
 - `src/evaluate.py`: exact singleton-aware macro F0.5 and CLI evaluation.
